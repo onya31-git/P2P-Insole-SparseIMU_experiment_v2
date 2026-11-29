@@ -30,6 +30,7 @@ uv run visualize.py --mesh --end 600 --step 3   # SMPL のメッシュも表示 
 uv run scripts/export_mesh.py --end 300         # メッシュを OBJ と AMASS 形式の npz に書き出す
 uv run mesh_viewer.py                           # SMPL メッシュの Web UI → http://127.0.0.1:8765/ (全フレーム再生可)
 uv run scripts/realtime_sim.py --ids D2S1T1     # リアルタイム動作のシミュレーション (窓をずらした推論の遅延と精度) → <output_dir>/realtime/
+uv run scripts/view_pressure.py --id D5S4T1     # インソールの圧力分布を補間の前後で見比べる Web UI → http://127.0.0.1:8770/
 ```
 
 `<output_dir>` は `config.yaml` の `paths.output_dir` (既定 `outputs/smpl`)。
@@ -135,7 +136,8 @@ uv run run_realtime.py --replay D2S1T1    # デバイス無しの動作確認 (�
 │   ├── check_bvh.py      BVH の解釈の確認 (順運動学と CSV の関節位置の比較)
 │   ├── fit_smpl.py       BVH → SMPL パラメータのフィッティング
 │   ├── realtime_sim.py   リアルタイム動作のシミュレーション (オフラインの処理は変更せず読み込むだけ)
-│   └── export_mesh.py    推論結果のメッシュを OBJ / AMASS 形式で書き出す
+│   ├── export_mesh.py    推論結果のメッシュを OBJ / AMASS 形式で書き出す
+│   └── view_pressure.py  圧力分布の前処理 (アーチファクトの補間) の前後を見比べる Web UI (+ view_pressure.html)
 │
 ├── body_models/          SMPL のモデル (pkl, git 管理外)
 │
@@ -188,6 +190,8 @@ uv run run_realtime.py --replay D2S1T1    # デバイス無しの動作確認 (�
    直後 2 サンプルしか見ないので、リアルタイム推定でもオフラインと同じ値になる。
    検出の集計は `outputs/calib/*.json` の `pressure_clean`。設定は `stats.json` に記録され、
    テスト時に学習時と異なるとエラーになる。
+   補間の結果は `uv run scripts/view_pressure.py` でセルごと・サンプルごとに確認できる (生の値 / 補間後 /
+   補間後 − ゼロ点 と、検出の種類。張り付いたセルは学習済みモデルの `stats.json` の値を使う)。
 2.5 **キャリブレーション** (`dataset/calibration.py`, `config.yaml` の `calibration`)
    収録の手順として、データ収集の直前に 1 回、全センサーを机に置いた静止記録 (`sensor/calib/D?S?A0_*.csv`) を取り、
    各収録の最初と最後に T ポーズを 3 秒キープする。地磁気 (Mag) は信頼度が低いため使わない。
