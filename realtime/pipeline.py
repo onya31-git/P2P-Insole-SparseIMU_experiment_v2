@@ -2,6 +2,8 @@
 リアルタイム推定の処理。オフラインの前処理と同じ計算を、届いたデータから逐次行う。
 
     Sample (部位ごと, 約 60 Hz)
+      → 圧力のアーチファクトの補間 (pressure_clean)                  dataset._apply_pressure_clean と同じ値
+        (直後 spike_future サンプルを見るので、インソールのサンプルはその分遅れて次へ進む)
       → 机置きデータの補正 (ジャイロのバイアス・圧力のゼロ点)       dataset._apply_static_calib と同じ
       → 時計のずれの補正 (インソールと IMU の clock_shift)          dataset._load_and_align_data と同じ
       → 100 Hz の共通の時刻に線形補間                                同上 (np.interp と同じ値)
@@ -25,6 +27,7 @@ import numpy as np
 import torch
 
 from dataset import calibration as calib
+from dataset import pressure_clean as pclean
 from dataset.dataset import InsoleIMUDataset, SENSOR_RE, subject_key
 from models import KinematicFusionSystem
 from utils.paths import get_paths
@@ -166,6 +169,14 @@ class RealtimePipeline:
         if trained != calib.config_flags(self.cc):
             raise ValueError(f"キャリブレーションの設定が学習時と異なります (学習時: {trained} / "
                              f"現在: {calib.config_flags(self.cc)})")
+        # --- 圧力のアーチファクトの補間 (学習時と同じであることを確認) ---
+        self.pc = pclean.merge_config(config.get('pressure_clean'))
+        trained = st.get('pressure_clean', 'disabled')
+        if trained != pclean.config_flags(self.pc):
+            raise ValueError(f"圧力の補間 (pressure_clean) の設定が学習時と異なります (学習時: {trained} / "
+                             f"現在: {pclean.config_flags(self.pc)})")
+        self.press_stuck = {f: [int(i) for i in v] for f, v in (st.get('press_stuck') or {}).items()}
+        self.cleaners = {}       # 足ごとの StreamCleaner (机置きデータの値が決まってから作る)
         self.enabled = self.cc['enabled']
         self.ref = ({p: np.asarray(v) for p, v in st['tpose_gravity_ref'].items()}
                     if self.enabled and st.get('tpose_gravity_ref') else None)
@@ -272,17 +283,28 @@ class RealtimePipeline:
             self._push_desk(s)
             return []
 
-        imu, press = s.imu, s.press
-        if self.enabled and self.static is not None:
-            c = self.static.get(s.part)
-            if c is not None:
-                if self.cc['gyro_bias']:
-                    imu = imu.copy()
-                    imu[:3] -= c['gyro_bias']
-                if self.cc['pressure_zero'] and press is not None and c['press_zero'] is not None:
-                    press = np.clip(press - c['press_zero'], 0.0, None)
-        vec = imu if press is None else np.concatenate([imu, press])
-        self.resampler.push(s.part, s.t_ms / 1000.0 - self.clock_shift[s.part], vec)
+        # 圧力のアーチファクトの補間 (生の値で判定するので机置きデータの補正の前。spike_future サンプル遅れて出てくる)
+        items = [(s.t_ms, s.imu, s.press, None)]
+        if self.pc['enabled'] and s.press is not None:
+            cl = self.cleaners.get(s.part)
+            if cl is None:
+                c = (self.static or {}).get(s.part) or {}
+                cl = self.cleaners[s.part] = pclean.StreamCleaner(
+                    c.get('press_zero'), self.pc, self.press_stuck.get(s.part))
+            items = [(pl[0], pl[1], cleaned, mask) for pl, cleaned, mask in cl.push((s.t_ms, s.imu), s.press)]
+
+        for t_ms, imu, press, mask in items:
+            if self.enabled and self.static is not None:
+                c = self.static.get(s.part)
+                if c is not None:
+                    if self.cc['gyro_bias']:
+                        imu = imu.copy()
+                        imu[:3] -= c['gyro_bias']
+                    if self.cc['pressure_zero'] and press is not None and c['press_zero'] is not None:
+                        press = np.clip(press - c['press_zero'], 0.0, None)
+            # vec = [IMU 6, 圧力 112, (補間した mask 112)]
+            vec = imu if press is None else np.concatenate([imu, press] + ([mask] if mask is not None else []))
+            self.resampler.push(s.part, t_ms / 1000.0 - self.clock_shift[s.part], vec)
         now = time.monotonic()
         self.last_arrival[s.part] = now
         stalled = {p for p, a in self.last_arrival.items() if now - a > self.max_wait}
@@ -334,6 +356,7 @@ class RealtimePipeline:
         if moving:
             self.log(f"  警告: 角速度が大きい部位があります {moving} deg/s (静止していない可能性)")
         self.desk_buf = {p: [] for p in PARTS}
+        self.cleaners = {}           # 無負荷の値が変わったので、圧力の補間をやり直す
         self.auto_tpose = False      # 装着してから T ポーズを始める
         self._after_static()
 
@@ -349,7 +372,7 @@ class RealtimePipeline:
         t = np.array([f[1] for f in self.tpose_buf])
         raw = {p: (None,
                    np.stack([f[2][p][:6] for f in self.tpose_buf]),
-                   np.stack([f[2][p][6:] for f in self.tpose_buf]) if p in FOOT_PARTS else None)
+                   np.stack([f[2][p][6:6 + NUM_PRESSURE] for f in self.tpose_buf]) if p in FOOT_PARTS else None)
                for p in PARTS}
         sens_t = {p: t for p in PARTS}
         cands = []
@@ -404,10 +427,14 @@ class RealtimePipeline:
     # 正規化・推論
     # ------------------------------------------------------------------
     def normalized_window(self, frames):
-        """補間後のフレーム列 → モデルの入力 (lp [T, 112], rp [T, 112], imu [T, 5, 6]) (正規化済み)。"""
+        """
+        補間後のフレーム列 → モデルの入力 (lp [T, 112, C], rp [T, 112, C], imu [T, 5, 6]) (正規化済み)。
+        C = 2 (pressure_clean.mask_channel) のときは 2 チャネル目が補間した mask。
+        """
+        NP = NUM_PRESSURE
         imu = np.stack([[f[2][p][:6] for p in IMU_ORDER] for f in frames])          # [T, 5, 6]
-        lp = np.stack([f[2]['FL'][6:] for f in frames])
-        rp = np.stack([f[2]['FR'][6:] for f in frames])
+        lp = np.stack([f[2]['FL'][6:6 + NP] for f in frames])
+        rp = np.stack([f[2]['FR'][6:6 + NP] for f in frames])
         if self.align is not None:
             for i, p in enumerate(IMU_ORDER):
                 R = self.align[p]
@@ -416,8 +443,14 @@ class RealtimePipeline:
         if self.scale is not None:
             lp, rp = lp * self.scale['FL'], rp * self.scale['FR']
         n = self.norm
-        return ((lp - n['lp_mean']) / n['lp_std'], (rp - n['rp_mean']) / n['rp_std'],
-                (imu - n['imu_mean']) / n['imu_std'])
+        lp, rp = (lp - n['lp_mean']) / n['lp_std'], (rp - n['rp_mean']) / n['rp_std']
+        if pclean.input_channels(self.pc) == 2:
+            lm = np.stack([f[2]['FL'][6 + NP:6 + 2 * NP] for f in frames])
+            rm = np.stack([f[2]['FR'][6 + NP:6 + 2 * NP] for f in frames])
+            lp, rp = np.stack([lp, lm], axis=-1), np.stack([rp, rm], axis=-1)
+        else:
+            lp, rp = lp[..., None], rp[..., None]
+        return lp, rp, (imu - n['imu_mean']) / n['imu_std']
 
     def _maybe_infer(self):
         if len(self.frames) < self.W:
@@ -438,7 +471,7 @@ class RealtimePipeline:
         dev = self.device
         with torch.no_grad():
             f32 = lambda x: torch.as_tensor(x, dtype=torch.float32, device=dev)[None]  # noqa: E731
-            trans, pose6d, contact, _ = self.model(f32(lp)[..., None], f32(rp)[..., None], f32(imu), self.betas)
+            trans, pose6d, contact, _ = self.model(f32(lp), f32(rp), f32(imu), self.betas)
             trans, pose6d, contact = trans[0], pose6d[0], torch.sigmoid(contact[0])
             idx = torch.arange(first - k0, target - k0 + 1, device=dev)
             tr, p6, c = trans[idx], pose6d[idx], contact[idx]
@@ -477,7 +510,8 @@ class RealtimePipeline:
             'contact': c.cpu().numpy(),
             'poses': aa.cpu().numpy(),
             'trans': tr.cpu().numpy(),
-            'pressure': {f: (latest[f][6:] * (self.scale[f] if self.scale else 1.0)) for f in FOOT_PARTS},
+            'pressure': {f: (latest[f][6:6 + NUM_PRESSURE] * (self.scale[f] if self.scale else 1.0))
+                         for f in FOOT_PARTS},
         }
 
     # ------------------------------------------------------------------

@@ -14,6 +14,8 @@
 """
 import torch.nn as nn
 
+from dataset import pressure_clean as pclean
+
 from models.pressure_encoder import PressureEncoder
 from models.imu_encoder import IMUEncoder
 from models.foot_fusion import FootFusion
@@ -29,7 +31,10 @@ class KinematicFusionSystem(nn.Module):
         # config の model セクションが無ければ各クラスのデフォルト値を使う
         mdl = (config or {}).get('model', {})
 
-        self.pressure_encoder = PressureEncoder(**mdl.get('pressure_encoder', {}))
+        # 圧力の入力のチャネル数は pressure_clean の設定で決まる (1: 圧力 / 2: 圧力 + 補間した mask)
+        pe_cfg = dict(mdl.get('pressure_encoder', {}))
+        pe_cfg['in_channels'] = pclean.input_channels(pclean.merge_config((config or {}).get('pressure_clean')))
+        self.pressure_encoder = PressureEncoder(**pe_cfg)
         self.imu_encoder = IMUEncoder(**mdl.get('imu_encoder', {}))
         self.foot_fusion = FootFusion(**mdl.get('foot_fusion', {}))
         self.lower_body_net = LowerBodyNet(**mdl.get('lower_body_net', {}))

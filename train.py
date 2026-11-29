@@ -89,6 +89,9 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
         contact_source=ds_cfg.get('contact_source', 'pressure'),
         canonical_heading=ds_cfg.get('canonical_heading', True),
         floor_normalize=ds_cfg.get('floor_normalize', True),
+        pressure_clean_cfg=config.get('pressure_clean'),
+        exclude_segments=ds_cfg.get('exclude_segments'),
+        imu_augment_cfg=config.get('imu_augment'),
         ids=resolve_ids(config, 'train', ids),
     )
 
@@ -133,7 +136,10 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
                 loss_pose, info = pose_loss_fn(pred_pos, gt_pos, pred_rot, gt_rot, pred_contact,
                                                gt_contact, kinematic_tree=KINEMATIC_TREE,
                                                pos_mean=pos_mean, pos_std=pos_std)
-            loss_cycle, _ = cycle_loss_fn(body_latent, lp, rp, imu)
+            # 圧力の値のチャネルだけを再構成する (2 チャネル目は補間した mask)
+            # IMU の取り付け向きの拡張をしたときは、回す前の IMU を循環損失の正解にする
+            imu_target = batch['imu_clean'].to(device) if 'imu_clean' in batch else imu
+            loss_cycle, _ = cycle_loss_fn(body_latent, lp[..., :1], rp[..., :1], imu_target)
             loss = loss_pose + cycle_w * loss_cycle
 
             loss.backward()

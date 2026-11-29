@@ -43,6 +43,11 @@
     - 収録の最初 / 最後の T ポーズ → IMU の取り付け向き (重力に対する傾き) の補正と、
       圧力を T ポーズ時の合計 (体重) で割る体重基準化
     結果は outputs/calib/{train,test}.json に保存される。
+
+圧力のアーチファクトの補間 (config の pressure_clean。詳細は dataset/pressure_clean.py):
+    センサーの生の値 (机置きデータのゼロ点を引く前) から振り切れ・欠落・一瞬のノイズを検出して補間する。
+    mask_channel が有効なら補間したセルの mask を圧力の 2 チャネル目にする (left_pressure が [T, 112, 2])。
+    検出の集計は outputs/calib/{train,test}.json の pressure_clean に入る。
 """
 import os
 import re
@@ -56,6 +61,8 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 
 from dataset import calibration as calib
+from dataset import pressure_clean as pclean
+from dataset import imu_augment as imuaug
 from utils.rotation import axis_angle_to_matrix, matrix_to_rot6d
 from utils.smpl import NUM_BETAS
 
@@ -298,7 +305,8 @@ def estimate_sync_offset(skel_t, skel_pos, sensor_t, sensor_gyro, max_lag_sec=5.
 class InsoleIMUDataset(Dataset):
     """
     出力テンソルの形状 (1 サンプル = seq_len フレームのチャンク):
-        left_pressure / right_pressure : [T, 112, 1]
+        left_pressure / right_pressure : [T, 112, C]  C = 1 (圧力) または 2 (圧力 + 補間した mask。
+                                                pressure_clean.mask_channel が有効なとき)
         imu_data                       : [T, 5, 6]  順序: AL, AR, FL, FR, BC
         gt_joint_pos                   : [T, 18, 3]
         gt_joint_rot                   : [T, 18, 6] (先頭4次元が関節の相対回転 W,X,Y,Z, 残り2次元は0)
@@ -323,10 +331,15 @@ class InsoleIMUDataset(Dataset):
     def __init__(self, data_path, seq_len=64, mode='train', stats=None,
                  exclude_calibration=True, sync_cfg=None, target='skeleton', smpl_cfg=None,
                  calib_cfg=None, ids=None, contact_source='pressure', canonical_heading=True,
-                 floor_normalize=True):
+                 floor_normalize=True, pressure_clean_cfg=None, exclude_segments=None,
+                 imu_augment_cfg=None):
         """
         Parameters
         ----------
+        exclude_segments : dict or None
+            使わない区間 {収録 ID: [[開始, 終了], ...]} (スケルトン時刻 [s]。終了 null なら収録の終わりまで)。
+            センサーのずれなど、収録の一部だけに異常があるときに使う。同期・床の高さ・T ポーズは収録全体で
+            求め、チャンクの分割と正規化の統計量からだけ除く (config.yaml の dataset.exclude_segments)。
         data_path : str
             sensor/ と skeleton/ を含むデータディレクトリ。
         mode : 'train' or 'test'
@@ -362,6 +375,14 @@ class InsoleIMUDataset(Dataset):
         calib_cfg : dict or None
             config.yaml の calibration セクション (dataset/calibration.py の DEFAULTS を参照)。
             None なら既定値 (有効)。テスト時は学習時 (stats) と同じ設定である必要がある。
+        pressure_clean_cfg : dict or None
+            config.yaml の pressure_clean セクション (dataset/pressure_clean.py の DEFAULTS を参照)。
+            None なら無効。テスト時は学習時 (stats) と同じ設定である必要がある。
+            データ拡張 (augment) は mode='train' のときだけ行う。
+        imu_augment_cfg : dict or None
+            config.yaml の imu_augment セクション (dataset/imu_augment.py の DEFAULTS を参照)。
+            mode='train' のときだけ IMU の取り付け向きをランダムに回す。None なら無効。
+            有効なときはバッチに回す前の IMU ('imu_clean', 正規化済み) も入れる (循環損失の正解に使う)。
         """
         if target not in ('skeleton', 'smpl'):
             raise ValueError(f"target は 'skeleton' か 'smpl' です: {target}")
@@ -396,6 +417,17 @@ class InsoleIMUDataset(Dataset):
         self.calib_info = {}
         self._a0_cache = {}
         self._calib_stats = {}
+        self.pclean = pclean.merge_config(pressure_clean_cfg)
+        self.press_channels = pclean.input_channels(self.pclean)
+        self.augment = (mode == 'train' and self.pclean['enabled']
+                        and float(self.pclean['augment']['prob']) > 0)
+        self.imu_aug = imuaug.merge_config(imu_augment_cfg)
+        self.imu_augment = mode == 'train' and self.imu_aug['enabled']
+        if self.imu_augment:
+            c = self.imu_aug
+            print(f"[Dataset] IMU の取り付け向きの拡張: 確率 {c['prob']}, 縦の軸まわり ±{c['twist_deg']}°, "
+                  f"傾き 〜{c['tilt_deg']}°, 対象 {c['parts']}")
+        self.press_stuck = {}   # 被験者キーごとの張り付いたセル {key: {'FL': [...], 'FR': [...]}}
         if contact_source not in ('pressure', 'mocap'):
             raise ValueError(f"contact_source は 'pressure' か 'mocap' です: {contact_source}")
         self.contact_source = contact_source
@@ -405,6 +437,9 @@ class InsoleIMUDataset(Dataset):
         self.floor_info = {}     # 収録ごとの床の高さ [mm] {p5, p50, p95} (floor_normalize)
         self.seq_len = seq_len
         self.exclude_calibration = exclude_calibration
+        self.exclude_segments = {
+            str(k).upper(): [(float(a), float('inf') if b is None else float(b)) for a, b in v]
+            for k, v in (exclude_segments or {}).items()}
 
         self.BP = NUM_BETAS   # 体型パラメータ (SMPL の β) の次元
         self.J = len(JOINT_NAMES)
@@ -423,6 +458,12 @@ class InsoleIMUDataset(Dataset):
                     f"キャリブレーションの設定が学習時と異なります (学習時: {trained} / 現在: {current})。"
                     f"config.yaml の calibration を学習時と同じにするか、再学習してください")
             first = next(iter(self.id_stats.values()))
+            trained = first.get('pressure_clean', 'disabled')
+            current = pclean.config_flags(self.pclean)
+            if trained != current:
+                raise ValueError(
+                    f"圧力の補間 (config の pressure_clean) が学習時と異なります (学習時: {trained} / 現在: {current})。"
+                    f"設定を学習時と同じにするか、再学習してください")
             for name, label in (('canonical_heading', '向きの正規化'), ('floor_normalize', '床の高さの補正')):
                 trained, current = bool(first.get(name, False)), getattr(self, name)
                 if trained != current:
@@ -559,25 +600,31 @@ class InsoleIMUDataset(Dataset):
 
     def _find_skeleton_files(self):
         """{data_id: path} を返す。ids 指定時は一致する収録だけに絞る。"""
-        files = {}
+        found = {}                     # {data_id: [path, ...]}
         for d in self._search_dirs(os.path.join(self.data_path, 'skeleton')):
             for path in glob.glob(os.path.join(d, '*.csv')):
                 m = SKELETON_RE.match(os.path.basename(path))
                 if m:
-                    self._check_unique(files, m.group(1).upper(), path)
-                    files[m.group(1).upper()] = path
-        if self.ids is None:
-            return files
+                    found.setdefault(m.group(1).upper(), []).append(path)
 
-        available = sorted(files)
-        selected = set()
-        for pat in self.ids:
-            hit = [i for i in available if fnmatch.fnmatchcase(i, pat)]
-            if not hit:
-                raise ValueError(f"ID '{pat}' に一致する収録 (スケルトン CSV) がありません。"
-                                 f"使える ID: {', '.join(available)}")
-            selected.update(hit)
-        return {i: files[i] for i in sorted(selected)}
+        if self.ids is None:
+            selected = set(found)
+        else:
+            available = sorted(found)
+            selected = set()
+            for pat in self.ids:
+                hit = [i for i in available if fnmatch.fnmatchcase(i, pat)]
+                if not hit:
+                    raise ValueError(f"ID '{pat}' に一致する収録 (スケルトン CSV) がありません。"
+                                     f"使える ID: {', '.join(available)}")
+                selected.update(hit)
+        # 重複は使う収録だけ確かめる (使わない収録の古いコピーが残っていても止めない)
+        files = {}
+        for i in sorted(selected):
+            for path in found[i]:
+                self._check_unique(files, i, path)
+                files[i] = path
+        return files
 
     def _smpl_path(self, data_id):
         """SMPL の npz のパス (ids 指定時は train / test のどちらのフォルダにあっても探す)。"""
@@ -604,6 +651,12 @@ class InsoleIMUDataset(Dataset):
             for i in range(feat_src.shape[1]):
                 res[:, i] = np.interp(t_target, t_src, feat_src[:, i])
             return res
+
+        # 圧力の張り付いたセル (被験者キーごと。補間で常に異常とする)
+        if self.pclean['enabled']:
+            self._resolve_press_stuck(
+                [d for d in sorted(skel_files) if not (self.exclude_calibration and re.search(r'A0$', d))],
+                sensor_files)
 
         # 各IDを読み込み (統計量計算のため一旦すべて保持)
         sessions = []
@@ -638,6 +691,9 @@ class InsoleIMUDataset(Dataset):
             for part in ('FL', 'FR'):
                 raw[part] = self._read_sensor_csv(parts[part], with_pressure=True)
 
+            # 圧力のアーチファクトの補間 (生の値で判定するので、机置きデータのゼロ点を引く前に行う)
+            press_mask = self._apply_pressure_clean(data_id, key, raw) if self.pclean['enabled'] else None
+
             # 机置きデータ (A0) のジャイロのバイアスと圧力のゼロ点を引く
             if self.calib['enabled']:
                 self._apply_static_calib(data_id, key, raw)
@@ -671,6 +727,15 @@ class InsoleIMUDataset(Dataset):
             info['frames_kept'] = f"{int(keep.sum())}/{len(keep)}"
             self.sync_info[data_id] = info
 
+            # 使わない区間 (dataset.exclude_segments)。チャンクの分割と統計量からだけ除く
+            valid = np.ones(len(skel_t), dtype=bool)
+            for a, b in self.exclude_segments.get(data_id, []):
+                valid &= ~((skel_t >= a) & (skel_t < b))
+            if not valid.all():
+                print(f"  除外する区間: {self.exclude_segments[data_id]} s → {int((~valid).sum())} フレーム "
+                      f"({(~valid).mean():.0%})")
+                info['excluded_frames'] = int((~valid).sum())
+
             aligned = {}
             for part, (_, imu, press) in raw.items():
                 aligned[part] = (
@@ -684,6 +749,11 @@ class InsoleIMUDataset(Dataset):
                  aligned['FR'][0], aligned['BC'][0]], axis=1)          # [T, 5, 6]
             press_fl = aligned['FL'][1]                                  # [T, 112]
             press_fr = aligned['FR'][1]                                  # [T, 112]
+            # 補間した mask も同じ時刻に線形補間する (0〜1 の値になる)
+            mask_fl = mask_fr = None
+            if press_mask is not None:
+                mask_fl = interp_feat(tq, sens_t['FL'], press_mask['FL'])  # [T, 112]
+                mask_fr = interp_feat(tq, sens_t['FR'], press_mask['FR'])  # [T, 112]
 
             # 接地ラベル (mocap はルート相対化する前のグローバル座標で計算する)
             if self.contact_source == 'pressure':
@@ -726,6 +796,7 @@ class InsoleIMUDataset(Dataset):
 
             sessions.append(dict(data_id=data_id, key=key, pos=pos, rot=rot,
                                  imu=imu_combined, lp=press_fl, rp=press_fr, contact=contact,
+                                 lm=mask_fl, rm=mask_fr, valid=valid,
                                  betas=betas, smpl=smpl, tpose=tpose))
 
         # ------------------------------------------------------------------
@@ -747,6 +818,8 @@ class InsoleIMUDataset(Dataset):
                 self.id_stats[key].update(self._calib_stats.get(key, {}))
                 self.id_stats[key]['canonical_heading'] = self.canonical_heading
                 self.id_stats[key]['floor_normalize'] = self.floor_normalize
+                self.id_stats[key]['pressure_clean'] = pclean.config_flags(self.pclean)
+                self.id_stats[key]['press_stuck'] = self.press_stuck.get(key)
                 print(f"[Dataset] 統計量を計算しました: {key} "
                       f"({[s['data_id'] for s in group]})")
         else:
@@ -758,15 +831,20 @@ class InsoleIMUDataset(Dataset):
                     self.id_stats[key].update(self._calib_stats.get(key, {}))
                     self.id_stats[key]['canonical_heading'] = self.canonical_heading
                     self.id_stats[key]['floor_normalize'] = self.floor_normalize
+                    self.id_stats[key]['pressure_clean'] = pclean.config_flags(self.pclean)
+                    self.id_stats[key]['press_stuck'] = self.press_stuck.get(key)
 
         # ------------------------------------------------------------------
         # seq_len ごとのチャンクに分割
         # ------------------------------------------------------------------
         all_seqs = []
         for s in sessions:
-            n = s['pos'].shape[0]
             count = 0
-            for i in range(0, n - self.seq_len, self.seq_len):
+            # 使わない区間をまたがないよう、有効なフレームの連続区間ごとに分割する
+            edges = np.diff(np.concatenate([[0], s['valid'].astype(int), [0]]))
+            starts = [i for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))
+                      for i in range(a, b - self.seq_len, self.seq_len)]
+            for i in starts:
                 e = i + self.seq_len
                 chunk = {
                     'data_id':        s['key'],                        # 正規化に使うキー
@@ -778,6 +856,9 @@ class InsoleIMUDataset(Dataset):
                     'gt_contact':     s['contact'][i:e],               # [T, 2] 左, 右
                     'body_params':    s['betas'],                      # [10] 体型 β
                 }
+                if s['lm'] is not None:
+                    chunk['left_mask'] = s['lm'][i:e]                  # [T, 112] 補間した mask
+                    chunk['right_mask'] = s['rm'][i:e]
                 if s['smpl'] is not None:
                     chunk['gt_smpl_pose'] = s['smpl']['pose6d'][i:e]       # [T, 24, 6]
                     chunk['gt_smpl_trans'] = s['smpl']['trans'][i:e]       # [T, 3]
@@ -948,6 +1029,56 @@ class InsoleIMUDataset(Dataset):
             if self.calib['pressure_zero'] and press is not None and c['press_zero'] is not None:
                 press = np.clip(press - c['press_zero'], 0.0, None)
             raw[part] = (t, imu, press)
+
+    # ------------------------------------------------------------------
+    # 圧力のアーチファクトの補間 (処理の中身は dataset/pressure_clean.py)
+    # ------------------------------------------------------------------
+    def _resolve_press_stuck(self, data_ids, sensor_files):
+        """
+        被験者キーごとの張り付いたセル。テスト時は学習時の値 (stats の press_stuck) を使い、
+        学習時 (または stats に無い被験者) はその被験者の収録の生の圧力から求める。
+        """
+        p_cols = [f'P{i}' for i in range(1, NUM_PRESSURE + 1)]
+        for key in sorted({subject_key(d) for d in data_ids}):
+            st = self.id_stats.get(key) if self._stats_given else None
+            if st is not None and st.get('press_stuck') is not None:
+                self.press_stuck[key] = {f: [int(i) for i in st['press_stuck'].get(f, [])]
+                                         for f in calib.FOOT_PARTS}
+            else:
+                if self._stats_given:
+                    print(f"[Clean] 警告: stats に {key} の張り付いたセルが無いため、このデータから求めます")
+                res = {}
+                for f in calib.FOOT_PARTS:
+                    presses = []
+                    for d in data_ids:
+                        path = sensor_files.get(d, {}).get(f)
+                        if subject_key(d) == key and path:
+                            df = pd.read_csv(path, usecols=p_cols, low_memory=False)
+                            presses.append(df.apply(pd.to_numeric, errors='coerce').fillna(0).to_numpy(np.float64))
+                    res[f] = pclean.stuck_cells(presses, self.pclean)
+                self.press_stuck[key] = res
+            print(f"[Clean] {key}: 張り付いたセル (常に補間) "
+                  + ", ".join(f"{f} {[i + 1 for i in v] or 'なし'}" for f, v in self.press_stuck[key].items()))
+
+    def _apply_pressure_clean(self, data_id, key, raw):
+        """
+        raw の FL / FR の圧力を補間した値に置き換え、補間した mask {part: [N, 112]} を返す。
+        無負荷の値には机置きデータ (A0) の生の値を使う (無ければ欠落は判定しない)。
+        """
+        a0 = self._static_calib(key)
+        masks, info = {}, {}
+        for part in calib.FOOT_PARTS:
+            t, imu, press = raw[part]
+            c = (a0 or {}).get('parts', {}).get(part) or {}
+            baseline = c.get('press_zero')
+            cleaned, masks[part], info[part] = pclean.clean(
+                press, baseline, self.pclean, self.press_stuck.get(key, {}).get(part))
+            raw[part] = (t, imu, cleaned)
+        self.calib_info.setdefault(data_id, {})['pressure_clean'] = info
+        print("  圧力の補間: " + ", ".join(
+            f"{p} {v['invalid_ratio']:.1%} (振り切れ {v['saturated_ratio']:.1%} / 欠落 {v['dropout_ratio']:.1%} / "
+            f"ノイズ {v['spike_ratio']:.1%})" for p, v in info.items()))
+        return masks
 
     def _tpose_candidates(self, sens_t, raw, skel_t, pos, offset):
         """
@@ -1129,10 +1260,10 @@ class InsoleIMUDataset(Dataset):
 
     @staticmethod
     def _compute_group_stats(group):
-        pos = np.concatenate([s['pos'] for s in group], axis=0)
-        lp = np.concatenate([s['lp'] for s in group], axis=0)
-        rp = np.concatenate([s['rp'] for s in group], axis=0)
-        imu = np.concatenate([s['imu'] for s in group], axis=0)
+        pos = np.concatenate([s['pos'][s['valid']] for s in group], axis=0)
+        lp = np.concatenate([s['lp'][s['valid']] for s in group], axis=0)
+        rp = np.concatenate([s['rp'][s['valid']] for s in group], axis=0)
+        imu = np.concatenate([s['imu'][s['valid']] for s in group], axis=0)
 
         # 位置は外れ値に強いロバスト統計量 (中央値 / 5-95 パーセンタイル幅)
         pos_std = (np.percentile(pos, 95, axis=0) - np.percentile(pos, 5, axis=0)) / 2.0
@@ -1165,14 +1296,35 @@ class InsoleIMUDataset(Dataset):
             'imu_data':       (st['imu_mean'], st['imu_std']),
         }
         out = {}
+        if self.imu_augment:
+            # 取り付け向きの拡張 (正規化前に回す)。循環損失の正解には回す前の値を使う
+            mean, std = norm['imu_data']
+            out['imu_clean'] = torch.tensor((chunk['imu_data'] - mean) / std, dtype=torch.float32)
+            rng = np.random.default_rng(np.random.randint(2 ** 31))
+            chunk = dict(chunk, imu_data=imuaug.augment_imu(
+                chunk['imu_data'].astype(np.float64, copy=True), np.asarray(st['imu_mean'])[:, 3:6],
+                self.imu_aug, rng))
         for k, v in chunk.items():
-            if k in ('data_id', 'gender'):
-                out[k] = v  # 文字列はそのまま
+            if k in ('data_id', 'gender', 'left_mask', 'right_mask'):
+                if k in ('data_id', 'gender'):
+                    out[k] = v  # 文字列はそのまま
                 continue
             if k in norm:
                 mean, std = norm[k]
                 v = (v - mean) / std
             out[k] = torch.tensor(v, dtype=torch.float32)
+
+        # 圧力: 学習時のデータ拡張 (アーチファクトを加える) と、補間した mask のチャネル
+        if self.pclean['enabled']:
+            for side in ('left', 'right'):
+                p = out[f'{side}_pressure'][..., 0].numpy().copy()     # [T, 112]
+                m = chunk.get(f'{side}_mask')
+                m = np.zeros_like(p) if m is None else m.astype(np.float32).copy()
+                if self.augment:
+                    rng = np.random.default_rng(np.random.randint(2 ** 31))
+                    pclean.augment_pressure(p, m, self.pclean, SKEL_FPS, rng)
+                chans = [p, m] if self.press_channels == 2 else [p]
+                out[f'{side}_pressure'] = torch.tensor(np.stack(chans, axis=-1), dtype=torch.float32)
         # 位置を mm に戻すための統計量 (骨長の損失・テスト時の逆正規化で使う)
         out['pos_mean'] = torch.tensor(st['pos_mean'], dtype=torch.float32)  # [J, 3]
         out['pos_std'] = torch.tensor(st['pos_std'], dtype=torch.float32)    # [J, 3]
@@ -1182,11 +1334,14 @@ class InsoleIMUDataset(Dataset):
 def get_dataloader(data_path, batch_size=32, seq_len=64, mode='train',
                    num_workers=0, stats=None, sync_cfg=None, target='skeleton', smpl_cfg=None,
                    calib_cfg=None, ids=None, contact_source='pressure', canonical_heading=True,
-                   floor_normalize=True):
+                   floor_normalize=True, pressure_clean_cfg=None, exclude_segments=None,
+                   imu_augment_cfg=None):
     dataset = InsoleIMUDataset(data_path, seq_len=seq_len, mode=mode, stats=stats,
                                sync_cfg=sync_cfg, target=target, smpl_cfg=smpl_cfg,
                                calib_cfg=calib_cfg, ids=ids, contact_source=contact_source,
-                               canonical_heading=canonical_heading, floor_normalize=floor_normalize)
+                               canonical_heading=canonical_heading, floor_normalize=floor_normalize,
+                               pressure_clean_cfg=pressure_clean_cfg, exclude_segments=exclude_segments,
+                               imu_augment_cfg=imu_augment_cfg)
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -1207,7 +1362,10 @@ if __name__ == '__main__':
                             ids=cfg['dataset'].get('train_ids'),
                             contact_source=cfg['dataset'].get('contact_source', 'pressure'),
                             canonical_heading=cfg['dataset'].get('canonical_heading', True),
-                            floor_normalize=cfg['dataset'].get('floor_normalize', True))
+                            floor_normalize=cfg['dataset'].get('floor_normalize', True),
+                            pressure_clean_cfg=cfg.get('pressure_clean'),
+                            exclude_segments=cfg['dataset'].get('exclude_segments'),
+                            imu_augment_cfg=cfg.get('imu_augment'))
     print(f"Dataset size: {len(loader.dataset)} sequences")
     print(f"Stats keys  : {list(loader.dataset.id_stats.keys())}")
     print(f"Sync        : { {k: round(v['offset_sec'], 2) for k, v in loader.dataset.sync_info.items()} }")

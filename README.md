@@ -60,6 +60,9 @@ uv run test.py  --ids D2S1T1                   # テストに使う収録
 ```
 
 - 毎回同じ指定にするなら `config.yaml` の `dataset.train_ids` / `dataset.test_ids` に書きます (`--ids` が優先)。
+  現在は D1〜D3 (収集システムの内部で圧力のオフセットを引いていた形式) を除外しています。
+  収録の一部だけを除くときは `dataset.exclude_segments` に区間を書きます
+  (D5S4A3 の足のセンサーのずれなど。`data/README.md` の「収集回ごとの注意」)。
 - ID を指定すると、`data/{sensor,skeleton,smpl}/` の `train/`・`test/` のどちらのフォルダにあっても探します。
   どちらも指定しなければ従来どおり、`train/` にある収録で学習し `test/` にある収録でテストします。
 - 学習に使った ID は `<output_dir>/checkpoints/data_ids.json` に保存され、
@@ -106,7 +109,9 @@ uv run run_realtime.py --replay D2S1T1    # デバイス無しの動作確認 (�
 │
 ├── dataset/
 │   ├── dataset.py        CSV 読み込み・センサーと mocap の時刻同期・正規化・チャンク分割
-│   └── calibration.py    机置きデータと T ポーズによるセンサーのキャリブレーション
+│   ├── calibration.py    机置きデータと T ポーズによるセンサーのキャリブレーション
+│   ├── pressure_clean.py 圧力のアーチファクト (振り切れ・欠落・一瞬のノイズ) の検出と補間
+│   └── imu_augment.py    IMU の取り付け向きのデータ拡張 (学習時のみ)
 ├── models/
 │   ├── system.py         モデル全体 KinematicFusionSystem (下図)
 │   └── *.py              各サブモジュール
@@ -174,6 +179,15 @@ uv run run_realtime.py --replay D2S1T1    # デバイス無しの動作確認 (�
    同じ時計のセンサーのまとまり (`sync.groups`, 既定は腕・背中の IMU / インソール) ごとにオフセットを推定し、
    まとまり間の差 (`clock_shift_sec`) をセンサー時刻から取り除いてから揃える。
    推定がうまくいかない場合は `config.yaml` の `sync.offsets` で手動指定できる。
+2.4 **圧力のアーチファクトの補間** (`dataset/pressure_clean.py`, `config.yaml` の `pressure_clean`)
+   自作インソールは衝撃や靴の圧迫で、セルの振り切れ (張り付き)・行の欠落・1〜2 サンプルだけの線状のノイズが出る
+   (`data/README.md` の「圧力センサーのアーチファクト」)。机置きデータのゼロ点を引く前の生の値から検出し、
+   直前の正常な値 → 上下左右のセルの平均 → 無負荷の値 の順に埋める。
+   補間したセルの mask は圧力の 2 チャネル目としてモデルに入れ (`mask_channel`)、学習時は検出しきれない
+   アーチファクトに強くするため、行・列の欠落や線状のノイズを加える (`augment`)。
+   直後 2 サンプルしか見ないので、リアルタイム推定でもオフラインと同じ値になる。
+   検出の集計は `outputs/calib/*.json` の `pressure_clean`。設定は `stats.json` に記録され、
+   テスト時に学習時と異なるとエラーになる。
 2.5 **キャリブレーション** (`dataset/calibration.py`, `config.yaml` の `calibration`)
    収録の手順として、データ収集の直前に 1 回、全センサーを机に置いた静止記録 (`sensor/calib/D?S?A0_*.csv`) を取り、
    各収録の最初と最後に T ポーズを 3 秒キープする。地磁気 (Mag) は信頼度が低いため使わない。
@@ -189,6 +203,13 @@ uv run run_realtime.py --replay D2S1T1    # デバイス無しの動作確認 (�
    - T ポーズが見つからない収録は被験者の平均 (学習時は他の収録、テスト時は `stats.json`) で代用する
    - 結果 (使った区間・補正角・不採用の区間とその理由・最初と最後の T ポーズの差) は `outputs/calib/*.json`。
      設定は `stats.json` に記録され、テスト時に学習時と異なるとエラーになる (設定を変えたら再学習)
+2.6 **IMU の取り付け向きのデータ拡張** (`dataset/imu_augment.py`, `config.yaml` の `imu_augment`。学習時のみ)
+   バンドのずれ・付け直しで、センサーの部位に対する向きは収録ごとに数十度変わり、T ポーズの補正では
+   重力軸まわりの向きが残る。学習時にチャンク・センサーごとに 50% の確率で一定の回転
+   (縦の軸 = 平均の加速度の向きのまわりに ±30° と、ランダムな軸まわりに 0〜10°) を Gyro / Acc に掛ける。
+   循環損失の正解には回す前の IMU を使う。テスト・リアルタイム推定には影響しない。
+   D4〜D7 の比較 (`outputs/exp_imuaug/`, 2 シード) で MPJPE 44.2 → 36.3 mm。D5S4T1 では学習データと取り付けが
+   15〜30° 違う左足のせいで 1 分程度の区間を大きく外していたが (約 60 mm)、これが無くなった (約 35 mm)。
 3. **前処理**
    関節位置は水平方向 (x, z) のみ CenterOfGravity 基準にする (高さ y は絶対値のまま)。
    被験者 (`D1S1` など) ごとに統計量を計算して正規化し、`seq_len` (200 フレーム = 2 秒) ごとに分割。

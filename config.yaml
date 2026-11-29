@@ -11,8 +11,16 @@ dataset:
   #   指定すると data/{sensor,skeleton,smpl}/ の train/・test/ のどちらにあっても ID で探す。
   #   null なら従来どおり train/ (学習) と test/ (テスト) のフォルダにある収録をすべて使う。
   #   train.py / test.py の --ids で一時的に上書きできる
-  train_ids: null
-  test_ids: null
+  #   ※ D1〜D3 は使わない。収集システムの内部で圧力のオフセットを引いて記録しており (無負荷で 0 付近)、
+  #     D4 以降 (オフセットを引かない生の値, 無負荷で約 310) と形式が違うため (2026-11-28 に決定。data/README.md)
+  #     D10 以降を加えるときはパターンを追加する
+  train_ids: ["D[4-9]S*A*"]
+  test_ids: ["D[4-9]S*T*"]
+  # 使わない区間 {収録 ID: [[開始, 終了], ...]} (スケルトン時刻 [s]。終了 null なら最後まで)
+  #   センサーのずれなど収録の一部だけに異常があるとき、その区間をチャンクと統計量から除く。
+  #   同期・床の高さ・T ポーズは収録全体で求める。ずれの見つけ方は data/README.md の「センサーのずれ」
+  exclude_segments:
+    D5S4A3: [[242, null]] # 243 秒で左足 (FL) のセンサーが足に対して 60〜110° 回転し、最後まで戻らない
   seq_len: 200
   num_workers: 0
   # 学習の正解の形式
@@ -53,6 +61,12 @@ smpl:
       gender: male # ※ 仮の値
       betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
     D5S4: #
+      gender: male # ※ 仮の値
+      betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
+    D6S5: #
+      gender: male # ※ 仮の値
+      betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
+    D7S6: #
       gender: male # ※ 仮の値
       betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
 
@@ -115,6 +129,42 @@ calibration:
     max_angle_deg: 45.0 # mocap で確認できないとき、基準の重力方向との差がこれ以内なら T ポーズとみなす
     mocap_check: true # 学習時に mocap の腕の向きで T ポーズかどうかを確認する (テスト時はセンサーのみで判定)
 
+# 圧力のアーチファクトの補間 (dataset/pressure_clean.py)
+#   自作インソールの振り切れ (張り付き)・行の欠落・衝撃による一瞬のノイズを、センサーの生の値から検出して補間する。
+#   リアルタイム処理 (run_realtime.py) でも同じ値になる (インソールのデータが spike_future サンプル遅れる)。
+#   設定を変えたら再学習が必要 (テスト時に学習時の設定と照合する)。検出の集計は <output_dir>/calib/*.json
+pressure_clean:
+  enabled: true
+  sat_level: 3100 # これ以上を振り切れとみなす (インソールの上限は FL 3155 / FR 3135)
+  sat_isolated_ratio: 0.3 # 周囲 8 セルの中央値が sat_level のこの割合未満なら異常 (周囲も高ければ本当の荷重)
+  stuck_ratio: 0.5 # 被験者の学習データでこの割合以上振り切れているセルは常に補間 (FL の P6 など)
+  floor_ratio: 0.5 # 机置きデータ (A0) の無負荷の値のこの割合を下回ったら欠落
+  min_baseline: 100 # 無負荷の値がこれ未満 (D1 / D3 のように無負荷で 0 を出すデバイス) なら欠落は判定しない
+  spike_past: 5 # 一瞬のノイズ: 直前 5 サンプルの中央値と
+  spike_future: 2 #              直後 2 サンプルの中央値の両方から同じ向きに離れていたら異常
+  spike_abs: 300 # その閾値 (生の値)
+  spike_rel: 0.5 # 同じく基準値に対する比 (大きい方を使う)
+  frame_ratio: 0.3 # 異常なセルがこの割合を超えたサンプルは全セルを補間する
+  hold_short: 3 # 補間: 直前 3 サンプル以内の正常な値 → 上下左右のセルの平均 →
+  hold_long: 30 #       直前 30 サンプル以内の正常な値 → 無負荷の値
+  mask_channel: true # 補間したセルの mask を圧力の 2 チャネル目としてモデルに入れる
+  augment: # 学習時のデータ拡張 (検出しきれないアーチファクトに強くする)
+    prob: 0.5 # チャンク・足ごとにアーチファクトを加える確率 (0 で無効)
+    line_drop_sec: [0.1, 2.0] # 行・列の欠落 (補間した扱い) の長さ [s]
+    stripe_prob: 0.02 # フレームごとに線状のノイズ (検出されなかった扱い) を加える確率
+    spike_prob: 0.01 # フレームごとに単独のセルを振り切れさせる確率
+
+# IMU の取り付け向きのデータ拡張 (dataset/imu_augment.py。学習時のみ)
+#   バンドのずれ・付け直しによる向きの違いに強くするため、チャンク・センサーごとに一定の回転をかけて学習する。
+#   T ポーズの補正 (calibration.imu_align) は傾きしか直せないので、縦の軸まわりの回転 (twist) が主。
+#   テスト・リアルタイム処理には影響しない (再学習すれば切り替えられる)
+imu_augment:
+  enabled: true # 2026-11-29 の比較 (outputs/exp_imuaug/) で MPJPE 44.2 → 36.3 mm (D5S4 は 60 → 35 mm)
+  prob: 0.5 # チャンク・センサーごとに回転をかける確率
+  twist_deg: 30.0 # 縦の軸 (立位での重力の向き) まわりに ±この角度 [deg] の一様乱数
+  tilt_deg: 10.0 # ランダムな軸まわりに 0〜この角度 [deg] の一様乱数
+  parts: [AL, AR, FL, FR, BC] # 対象のセンサー
+
 training:
   batch_size: 32
   learning_rate: 0.0001
@@ -128,7 +178,7 @@ test:
 model:
   pressure_encoder:
     num_sensors: 112 # 圧力センサー 8x14
-    in_channels: 1
+    # in_channels は pressure_clean の設定で自動的に決まる (mask_channel 有効で 2)
   imu_encoder:
     in_features: 6 # Gyro 3 + Acc 3 (Mag は使わない)
   foot_fusion:

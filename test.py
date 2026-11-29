@@ -72,6 +72,8 @@ def test(config_path=DEFAULT_CONFIG, ids=None):
         contact_source=ds_cfg.get('contact_source', 'pressure'),
         canonical_heading=ds_cfg.get('canonical_heading', True),
         floor_normalize=ds_cfg.get('floor_normalize', True),
+        pressure_clean_cfg=config.get('pressure_clean'),
+        exclude_segments=ds_cfg.get('exclude_segments'),
         ids=resolve_ids(config, 'test', ids),
     )
     check_overlap(paths, dataloader.dataset.data_ids)

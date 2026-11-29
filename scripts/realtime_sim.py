@@ -255,7 +255,9 @@ def main():
         ids=resolve_ids(config, 'test', args.ids),
         contact_source=ds_cfg.get('contact_source', 'pressure'),
         canonical_heading=ds_cfg.get('canonical_heading', True),
-        floor_normalize=ds_cfg.get('floor_normalize', True))
+        floor_normalize=ds_cfg.get('floor_normalize', True),
+        pressure_clean_cfg=config.get('pressure_clean'),
+        exclude_segments=(config.get('dataset') or {}).get('exclude_segments'))
     streams = load_streams(dataset)
     bank = SMPLBank(config, device)
 
