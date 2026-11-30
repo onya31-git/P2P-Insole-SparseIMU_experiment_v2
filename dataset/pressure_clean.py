@@ -41,6 +41,8 @@
 学習時のデータ拡張 (augment_pressure): 検出しきれないアーチファクトに強くするため、正規化した後の
 チャンクに行・列の欠落 (補間した扱い, mask = 1) と、検出されない線状のノイズ・振り切れ (mask = 0) を加える。
 """
+import collections
+
 import numpy as np
 import pandas as pd
 
@@ -135,10 +137,15 @@ def _neighbors_at(g, where, offsets, pad_mode='edge'):
     g [N, 8, 14] のうち where ([N, 8, 14] の bool) のセルの近傍を [M, K] で返す (M = where の数)。
     pad_mode='edge' は記録の端を最も近いセルで埋め、'nan' は NaN (近傍なし) にする。
     """
+    # np.pad は小さな配列では遅い (リアルタイム処理ではサンプルごとに呼ばれる) ので、直接埋める
+    N, R, C = g.shape
+    gp = np.full((N, R + 2, C + 2), np.nan)
+    gp[:, 1:-1, 1:-1] = g
     if pad_mode == 'edge':
-        gp = np.pad(g, ((0, 0), (1, 1), (1, 1)), mode='edge')
-    else:
-        gp = np.pad(g, ((0, 0), (1, 1), (1, 1)), mode='constant', constant_values=np.nan)
+        gp[:, 0, 1:-1] = g[:, 0]
+        gp[:, -1, 1:-1] = g[:, -1]
+        gp[:, :, 0] = gp[:, :, 1]
+        gp[:, :, -1] = gp[:, :, -2]
     n, r, c = np.nonzero(where)
     return np.stack([gp[n, r + 1 + di, c + 1 + dj] for di, dj in offsets], axis=-1)
 
@@ -361,33 +368,63 @@ class StreamCleaner:
     """
     リアルタイム処理用。サンプルを 1 つずつ受け取り、spike_future サンプル遅れで clean() と同じ値を返す。
     受け取ったサンプルに付いている任意のデータ (時刻・IMU など) も一緒に遅らせて返す。
+    各サンプルの検出は前後 spike_past / spike_future サンプルだけで決まるので、サンプルごとに 1 回だけ行い、
+    補間に使う過去のサンプル (異常は NaN) を hold_long サンプル分ためておく
+    (受け取るたびにバッファ全体を clean() し直すと、線の判定を加えたときリアルタイムに間に合わなかった)。
     """
     def __init__(self, baseline, cfg, stuck=None):
         self.cfg = cfg
         self.baseline = baseline
         self.stuck = stuck
-        self.past, self.future = receptive_field(cfg)
-        self.buf = []        # [(payload, press [112])]
-        self.start = 0       # buf[0] の通し番号
-        self.n_out = 0       # 出力したサンプル数 (= 次に出力するサンプルの通し番号)
+        self.sp, self.fu = cfg['spike_past'], cfg['spike_future']
+        self.raw = collections.deque(maxlen=self.sp + 1 + self.fu)      # [(payload, press [112])]
+        self.hist = collections.deque(maxlen=max(cfg['hold_long'], cfg['hold_short']))  # 出力済みの xv
+        self.n_in = 0        # 受け取ったサンプル数
+        b = np.zeros(NUM_CELLS) if baseline is None else np.asarray(baseline, dtype=np.float64)
+        self.fill_base = b if baseline is None else np.where(b >= cfg['min_baseline'], b, 0.0)
+
+    @staticmethod
+    def _last_valid(hist, limit):
+        """hist [n, 112] の最後の limit サンプルのうち、セルごとに最も新しい正常な値 (無ければ NaN)。"""
+        h = hist[-limit:]
+        if len(h) == 0:
+            return np.full(NUM_CELLS, np.nan)
+        valid = ~np.isnan(h)
+        last = len(h) - 1 - np.argmax(valid[::-1], axis=0)
+        return np.where(valid.any(axis=0), h[last, np.arange(NUM_CELLS)], np.nan)
 
     def push(self, payload, press):
         """戻り値: 出力できるようになったサンプルのリスト [(payload, cleaned [112], mask [112])]。"""
-        self.buf.append((payload, np.asarray(press, dtype=np.float64)))
-        out = []
-        # 直後 future サンプルがそろったサンプルを出力する
-        while self.start + len(self.buf) - self.future > self.n_out:
-            i = self.n_out - self.start
-            x = np.stack([b[1] for b in self.buf[:i + self.future + 1]])
-            cleaned, mask, _ = clean(x, self.baseline, self.cfg, self.stuck)
-            out.append((self.buf[i][0], cleaned[i], mask[i]))
-            self.n_out += 1
-            # 次に出力するサンプルより past サンプル以上前のものは不要
-            new_start = max(0, self.n_out - self.past)
-            if new_start > self.start:
-                del self.buf[:new_start - self.start]
-                self.start = new_start
-        return out
+        self.raw.append((payload, np.asarray(press, dtype=np.float64)))
+        self.n_in += 1
+        j = self.n_in - 1 - self.fu          # 直後 spike_future サンプルがそろったサンプルの通し番号
+        if j < 0:
+            return []
+        # サンプル j の前後 (記録の先頭では先頭から)。clean() と同じく範囲外は端の値で埋まる
+        items = list(self.raw)[-(min(j, self.sp) + 1 + self.fu):]
+        i = len(items) - 1 - self.fu
+        w = np.stack([it[1] for it in items])
+        inv = detect(w, self.baseline, self.cfg, self.stuck)['invalid'][i]
+        x = w[i]
+        xv = np.where(inv, np.nan, x)
+        out = x.copy()
+        if inv.any():
+            # clean() と同じ順番 (直前の値 (短) → 近傍 → 直前の値 (長) → 無負荷の値)
+            hist = np.array(self.hist) if self.hist else np.empty((0, NUM_CELLS))
+            fill = np.full(NUM_CELLS, np.nan)
+            cands = (lambda todo: self._last_valid(hist, self.cfg['hold_short']),
+                     lambda todo: _spatial(xv[None], todo[None])[0],
+                     lambda todo: self._last_valid(hist, self.cfg['hold_long']))
+            for make in cands:
+                todo = inv & np.isnan(fill)
+                if not todo.any():
+                    break
+                fill[todo] = make(todo)[todo]
+            todo = inv & np.isnan(fill)
+            fill[todo] = self.fill_base[todo]
+            out[inv] = fill[inv]
+        self.hist.append(xv)
+        return [(items[i][0], out, inv.astype(np.float64))]
 
 
 # ----------------------------------------------------------------------
