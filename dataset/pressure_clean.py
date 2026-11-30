@@ -6,6 +6,11 @@
   1. 振り切れ   : セルが上限値 (FL 3155 / FR 3135) に張り付く。FL の P6・FR の P11 はほぼ常に上限
   2. 欠落       : 行 (14 セル) やその一部が無負荷の値 (約 310) より大きく下がる。D5S4 の左足の行 5 など
   3. 一瞬のノイズ: 1〜2 サンプルだけ行・列の線や行列全体が跳ねる (ジョグなど衝撃の大きい動作で多い)
+  4. 線の欠落   : 行 (14 セル) や列 (8 セル) 全体が無負荷の値 (荷重 0) に落ちる。両隣の線には荷重があるので
+                  本当の荷重ではない。D4〜D6 の列 6 / 8 / 10 / 12 (FL)・7 / 9 / 11 (FR) は 1 本おきに、
+                  サンプル単位で落ちたり戻ったりする。D4S3 の FL の列 12 はほぼ常に落ちている
+  5. 線の浮き   : 行や列の全体が両隣より一様に高くなる。張り付いたセル (FL の P6・FR の P11) の列や、
+                  隣の線が欠落した直後の線 (D5S4T1 の FL の行 5 → 行 6) に出る
 
 処理 (センサーのサンプル単位。机置きデータのゼロ点を引く前の生の値に対して行う):
   検出
@@ -17,10 +22,15 @@
                 A0 の値が min_baseline 未満のデバイス (無負荷で 0 を出す D1 / D3 など) では判定しない
     - 一瞬のノイズ: 直前 spike_past サンプルの中央値と、直後 spike_future サンプルの中央値の
                 両方から同じ向きに閾値以上離れている (荷重の変化なら直後もその値が続くので外れない)
-    - 異常なセルが frame_ratio を超えるサンプルは全セルを異常とする
+    - 異常なセルが frame_ratio を超えるサンプルは全セルを異常とする (ここまでのセル単位の検出で数える)
+    - 線の欠落・浮き (_line_artifacts): 荷重 (生の値 − 無負荷の値) を行・列ごとに両隣の線と比べ、
+                線全体を異常とする。行列の端の線は判定しない (足の縁で本当に荷重が無いのと区別できない)
+        欠落: 両隣に荷重がある位置の line_drop_frac 以上で、セルが両隣の小さい方の line_drop_ratio 倍以下
+              (または無負荷より低い)
+        浮き: 線のセルの line_lift_frac 以上が、両隣の大きい方の line_lift_ratio 倍 + line_lift_abs を超える
   補間 (異常なセルを次の順に埋める)
-    1. 直前 hold_short サンプル以内に正常な値があればその値 (一瞬のノイズ)
-    2. 上下左右の正常なセルの平均 → 斜めも含めた 8 近傍の平均 (張り付いたセル・行の欠落)
+    1. 直前 hold_short サンプル以内に正常な値があればその値 (一瞬のノイズ・線が一瞬だけ落ちたとき)
+    2. 上下左右の正常なセルの平均 → 斜めも含めた 8 近傍の平均 (張り付いたセル・線の欠落・浮き)
     3. 直前 hold_long サンプル以内の正常な値 (行列全体が続けて乱れたとき)
     4. 無負荷の値 (A0。無ければ 0)
   補間したセルは mask = 1 とし、mask_channel が有効ならモデルの入力の 2 チャネル目になる。
@@ -49,6 +59,13 @@ DEFAULTS = {
     'spike_abs': 300.0,          # 一瞬のノイズの閾値 (生の値)
     'spike_rel': 0.5,            # 同じく基準値に対する比 (大きい方を使う)
     'frame_ratio': 0.3,          # 異常なセルがこの割合を超えたら全セルを異常とする
+    # 線の欠落・浮きは、設定が無い (追加前の config) と無効 (config.yaml では 0.15 / 1.5)
+    'line_drop_ratio': 0.0,      # セルの荷重が両隣の線の同じ位置の小さい方のこの割合以下なら「抜け」(0 で無効)
+    'line_drop_support': 50.0,   # 同じく両隣の荷重 (生の値 − 無負荷の値) がともにこれ以上の位置だけ判定
+    'line_lift_ratio': 0.0,      # セルが両隣の大きい方の lift_ratio 倍 + line_lift_abs を超えたら「浮き」(0 で無効)
+    'line_lift_abs': 100.0,      # 同じく差の最小値 (生の値)
+    'line_drop_frac': 0.6,       # 判定できたセルのこの割合以上が抜けていたら線全体を欠落とする
+    'line_lift_frac': 0.75,      # 線のセルのこの割合以上が浮いていたら線全体を浮きとする
     'hold_short': 3,             # 補間 1 の範囲 [サンプル]
     'hold_long': 30,             # 補間 3 の範囲 [サンプル]
     'mask_channel': True,        # 補間したセルの mask をモデルの入力 (2 チャネル目) にする
@@ -64,6 +81,9 @@ DEFAULTS = {
 _FLAG_KEYS = ('sat_level', 'sat_isolated_ratio', 'stuck_ratio', 'floor_ratio', 'min_baseline', 'spike_past',
               'spike_future', 'spike_abs', 'spike_rel', 'frame_ratio', 'hold_short', 'hold_long',
               'mask_channel')
+# 線の欠落・浮きの設定。無効 (ratio = 0) のときは照合の文字列に入れない (追加する前に学習したモデルと一致させる)
+_LINE_DROP_KEYS = ('line_drop_ratio', 'line_drop_support', 'line_drop_frac')
+_LINE_LIFT_KEYS = ('line_lift_ratio', 'line_lift_abs', 'line_lift_frac')
 
 
 def merge_config(cfg):
@@ -77,6 +97,8 @@ def merge_config(cfg):
         out[k] = int(out[k])
         if out[k] < 1:
             raise ValueError(f"pressure_clean.{k} は 1 以上にしてください: {out[k]}")
+    for k in set(_LINE_DROP_KEYS + _LINE_LIFT_KEYS):
+        out[k] = float(out[k] or 0.0)
     return out
 
 
@@ -84,7 +106,12 @@ def config_flags(cfg):
     """学習時とテスト時で前処理が一致しているかを確かめるための文字列。"""
     if not cfg['enabled']:
         return 'disabled'
-    return ','.join(f"{k}={cfg[k]}" for k in _FLAG_KEYS)
+    keys = list(_FLAG_KEYS)
+    if cfg['line_drop_ratio'] > 0:
+        keys += _LINE_DROP_KEYS
+    if cfg['line_lift_ratio'] > 0:
+        keys += _LINE_LIFT_KEYS
+    return ','.join(f"{k}={cfg[k]}" for k in keys)
 
 
 def input_channels(cfg):
@@ -135,6 +162,62 @@ def _window_median(x, before, after):
     return np.median(w, axis=-1)
 
 
+def _beside(ap, skip, step):
+    """
+    内側の線 (1 〜 nl-2) それぞれの step 側 (±1) の隣の線 [N, nl-2, nc]。ap は線 [N, nl, nc] の前後に
+    NaN の線を 1 本ずつ足したもの。隣の線が skip ([N, nl]) のサンプルでは 1 つ先の線を使う (行列の外なら NaN)。
+    リアルタイム処理ではサンプルごとに呼ばれるので、線ごとのループにせずまとめて計算する。
+    """
+    nl = skip.shape[1]
+    # ap の番号は元の線の番号 + 1
+    near = ap[:, 2 + step:nl + step]                # 線 l + step (l = 1 .. nl-2)
+    far = ap[:, 2 + 2 * step:nl + 2 * step]         # 線 l + 2 step (前後に足した NaN の線を含む)
+    return np.where(skip[:, 1 + step:nl - 1 + step, None], far, near)
+
+
+def _line_artifacts(load, ok, below, cfg):
+    """
+    線 (行または列) 単位のアーチファクト。load: [N, nl, nc] 荷重 (生の値 − 無負荷の値) を線ごとに並べたもの,
+    ok: 同じ形の bool (他の検出で異常でないセル), below: 同じ形の bool (欠落 = 無負荷より低いと検出したセル)。
+    戻り値 (欠落, 浮き) それぞれ [N, nl] の bool。
+    行列の端の線は片側にしか隣が無く、本当に荷重が無い (足の縁) のと区別できないので判定しない。
+      欠落: 両隣の同じ位置のセルがともに line_drop_support 以上の位置 (線の 1/4 以上必要) のうち、
+            line_drop_frac 以上でセルが両隣の小さい方の line_drop_ratio 倍以下か、無負荷より低い
+            (数セルだけ値が残る欠落も拾う)。
+            隣の線も平均が line_drop_support 未満なら 1 つ先の線と比べる (1 本おきに欠落する列があるため)
+      浮き: 線のセルの line_lift_frac 以上が、両隣の同じ位置のセルの大きい方の
+            line_lift_ratio 倍 + line_lift_abs を超える。欠落した線は隣として使わず 1 つ先と比べる
+    """
+    N, nl, nc = load.shape
+    Lm = np.where(ok, load, np.nan)
+    Lp = np.full((N, nl + 2, nc), np.nan)             # 前後に NaN の線を足す
+    Lp[:, 1:-1] = Lm
+    cnt = ok.sum(axis=2)
+    mean = np.where(cnt > 0, np.where(ok, load, 0.0).sum(axis=2) / np.maximum(cnt, 1), np.nan)
+    drop = np.zeros((N, nl), dtype=bool)
+    lift = np.zeros((N, nl), dtype=bool)
+    v = Lm[:, 1:-1]                                   # 内側の線 [N, nl-2, nc]
+    if cfg['line_drop_ratio'] > 0:
+        low = ~(mean >= cfg['line_drop_support'])     # NaN (全セルが異常) も低い扱い
+        need = max(2, int(np.ceil(nc / 4)))
+        sup = np.minimum(_beside(Lp, low, -1), _beside(Lp, low, 1))   # 片側でも NaN なら判定しない
+        bl = below[:, 1:-1]
+        with np.errstate(invalid='ignore'):
+            judged = (sup >= cfg['line_drop_support']) & (~np.isnan(v) | bl)   # 両隣に荷重がある位置
+            gap = judged & (bl | (v <= cfg['line_drop_ratio'] * sup))
+        nj = judged.sum(axis=2)
+        drop[:, 1:-1] = (nj >= need) & (gap.sum(axis=2) >= cfg['line_drop_frac'] * nj)
+    if cfg['line_lift_ratio'] > 0:
+        gone = drop | (cnt == 0)
+        nb = np.fmax(_beside(Lp, gone, -1), _beside(Lp, gone, 1))
+        valid = ~np.isnan(v) & ~np.isnan(nb)
+        with np.errstate(invalid='ignore'):
+            up = valid & (v > cfg['line_lift_ratio'] * np.maximum(nb, 0.0) + cfg['line_lift_abs'])
+        nv = valid.sum(axis=2)
+        lift[:, 1:-1] = (nv * 2 >= nc) & (up.sum(axis=2) >= cfg['line_lift_frac'] * nv) & ~gone[:, 1:-1]
+    return drop, lift
+
+
 def stuck_cells(presses, cfg):
     """
     張り付いたセル (0 始まりの番号のリスト)。presses: 同じインソールの生の圧力 [N, 112] のリスト。
@@ -179,9 +262,28 @@ def detect(x, baseline, cfg, stuck=None):
     spike = ((dp > thr) & (df > thr)) | ((dp < -thr) & (df < -thr))
 
     invalid = sat | floor | spike
+    # 行列全体の乱れはセル単位の検出だけで判定する (欠落した線が多いだけのサンプルを丸ごと捨てないため)
     frame = invalid.mean(axis=1) > cfg['frame_ratio']
+
+    line_drop = np.zeros((N, ROWS, COLS), dtype=bool)
+    line_lift = np.zeros((N, ROWS, COLS), dtype=bool)
+    if cfg['line_drop_ratio'] > 0 or cfg['line_lift_ratio'] > 0:
+        load = (x - (0.0 if baseline is None else np.asarray(baseline, dtype=np.float64))).reshape(N, ROWS, COLS)
+        ok = ~invalid.reshape(N, ROWS, COLS)
+        below = floor.reshape(N, ROWS, COLS)
+        d, u = _line_artifacts(load, ok, below, cfg)                                  # 行 (14 セル)
+        line_drop |= d[:, :, None]
+        line_lift |= u[:, :, None]
+        d, u = _line_artifacts(*(a.transpose(0, 2, 1) for a in (load, ok, below)), cfg)   # 列 (8 セル)
+        line_drop |= d[:, None, :]
+        line_lift |= u[:, None, :]
+    line_drop = line_drop.reshape(N, NUM_CELLS)
+    line_lift = line_lift.reshape(N, NUM_CELLS)
+
+    invalid = invalid | line_drop | line_lift
     invalid[frame] = True
-    return {'sat': sat, 'floor': floor, 'spike': spike, 'frame': frame, 'invalid': invalid}
+    return {'sat': sat, 'floor': floor, 'spike': spike, 'frame': frame,
+            'line_drop': line_drop, 'line_lift': line_lift, 'invalid': invalid}
 
 
 # ----------------------------------------------------------------------
@@ -246,6 +348,8 @@ def clean(x, baseline, cfg, stuck=None):
         'saturated_ratio': round(float(det['sat'].mean()), 5),
         'dropout_ratio': round(float(det['floor'].mean()), 5),
         'spike_ratio': round(float(det['spike'].mean()), 5),
+        'line_drop_ratio': round(float(det['line_drop'].mean()), 5),
+        'line_lift_ratio': round(float(det['line_lift'].mean()), 5),
         'bad_frames': int(det['frame'].sum()),
         # 収録の半分以上で異常だったセル (P 番号)。張り付き・欠落し続けているセル
         'persistent_cells': [int(i) + 1 for i in np.flatnonzero(inv.mean(axis=0) > 0.5)],

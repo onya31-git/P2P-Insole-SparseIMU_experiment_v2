@@ -111,7 +111,7 @@ uv run run_realtime.py --replay D2S1T1    # デバイス無しの動作確認 (�
 ├── dataset/
 │   ├── dataset.py        CSV 読み込み・センサーと mocap の時刻同期・正規化・チャンク分割
 │   ├── calibration.py    机置きデータと T ポーズによるセンサーのキャリブレーション
-│   ├── pressure_clean.py 圧力のアーチファクト (振り切れ・欠落・一瞬のノイズ) の検出と補間
+│   ├── pressure_clean.py 圧力のアーチファクト (振り切れ・欠落・一瞬のノイズ・線の欠落 / 浮き) の検出と補間
 │   └── imu_augment.py    IMU の取り付け向きのデータ拡張 (学習時のみ)
 ├── models/
 │   ├── system.py         モデル全体 KinematicFusionSystem (下図)
@@ -183,7 +183,11 @@ uv run run_realtime.py --replay D2S1T1    # デバイス無しの動作確認 (�
    推定がうまくいかない場合は `config.yaml` の `sync.offsets` で手動指定できる。
 2.4 **圧力のアーチファクトの補間** (`dataset/pressure_clean.py`, `config.yaml` の `pressure_clean`)
    自作インソールは衝撃や靴の圧迫で、セルの振り切れ (張り付き)・行の欠落・1〜2 サンプルだけの線状のノイズが出る
-   (`data/README.md` の「圧力センサーのアーチファクト」)。机置きデータのゼロ点を引く前の生の値から検出し、
+   (`data/README.md` の「圧力センサーのアーチファクト」)。さらに行・列の全体が荷重 0 に落ちる「線の欠落」と、
+   全体が両隣より一様に高くなる「線の浮き」を、両隣の線と比べて検出し線ごと補間する (`line_drop_*`, `line_lift_*`)。
+   線の判定の追加は D4〜D7 の比較 (`outputs/exp_line/`, 2 シード) で MPJPE 36.3 → 36.4 mm とシード間の差の範囲内
+   (列が死んでいる D4S3 は 1〜1.5 mm 改善、D5S4 は悪化)。`outputs/smpl` はこの設定で学習したもの (line_s1)。
+   机置きデータのゼロ点を引く前の生の値から検出し、
    直前の正常な値 → 上下左右のセルの平均 → 無負荷の値 の順に埋める。
    補間したセルの mask は圧力の 2 チャネル目としてモデルに入れ (`mask_channel`)、学習時は検出しきれない
    アーチファクトに強くするため、行・列の欠落や線状のノイズを加える (`augment`)。

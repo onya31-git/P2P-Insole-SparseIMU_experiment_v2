@@ -45,7 +45,7 @@ FEET = ('FL', 'FR')
 HTML = Path(__file__).with_suffix('.html')
 
 # セルごとの検出の種類 (ビットフラグ。ブラウザ側と同じ値)
-SAT, FLOOR, SPIKE, FRAME, STUCK = 1, 2, 4, 8, 16
+SAT, FLOOR, SPIKE, FRAME, STUCK, LDROP, LLIFT = 1, 2, 4, 8, 16, 32, 64
 
 
 class _A0Finder:
@@ -154,7 +154,8 @@ class PressureData:
             baseline = c.get('press_zero')
             det = pclean.detect(press, baseline, self.cfg, stuck.get(f))
             cleaned, mask, info = pclean.clean(press, baseline, self.cfg, stuck.get(f))
-            code = (det['sat'] * SAT | det['floor'] * FLOOR | det['spike'] * SPIKE).astype(np.uint8)
+            code = (det['sat'] * SAT | det['floor'] * FLOOR | det['spike'] * SPIKE |
+                    det['line_drop'] * LDROP | det['line_lift'] * LLIFT).astype(np.uint8)
             code[det['frame']] |= FRAME
             if stuck.get(f):
                 code[:, stuck[f]] |= STUCK
