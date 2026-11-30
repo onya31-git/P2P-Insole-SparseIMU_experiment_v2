@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>圧力分布ビューア</title>
+<style>
+  :root {
+    --bg: #15171c; --panel: #1d2027; --panel2: #252933; --line: #343947; --text: #e6e8ee; --muted: #9aa1b2;
+    --accent: #7aa7ff; --fl: #4fc3f7; --fr: #ffb74d;
+    --sat: #ef5350; --stuck: #a1887f; --floor: #42a5f5; --spike: #ffee58; --frame: #ce93d8;
+    --ldrop: #26c6da; --llift: #ffa726;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 system-ui, "Segoe UI", "Yu Gothic UI", "Hiragino Sans", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 15px; margin: 0 8px 0 0; font-weight: 600; }
+  label { color: var(--muted); }
+  select, button { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font: inherit; }
+  button { cursor: pointer; min-width: 34px; }
+  button:hover, select:hover { border-color: var(--accent); }
+  .group { display: flex; align-items: center; gap: 6px; }
+  .chk { display: flex; align-items: center; gap: 4px; color: var(--text); }
+  #status { color: var(--muted); margin-left: auto; }
+  #status.err { color: var(--sat); }
+  main { padding: 12px 16px 24px; }
+  #feet { display: flex; flex-wrap: wrap; gap: 12px; }
+  .foot { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .foot h2 { font-size: 14px; margin: 0 0 6px; display: flex; gap: 12px; align-items: baseline; }
+  .foot h2 .stat { font-size: 12px; color: var(--muted); font-weight: 400; }
+  .maps { display: flex; gap: 10px; flex-wrap: wrap; }
+  .map { display: flex; flex-direction: column; gap: 3px; }
+  .map span { font-size: 12px; color: var(--muted); }
+  canvas { display: block; }
+  .maps canvas { cursor: crosshair; }
+  #below { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 12px; margin-top: 12px; }
+  @media (max-width: 1100px) { #below { grid-template-columns: minmax(0, 1fr); } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .card h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; }
+  #transport { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+  #time { font-variant-numeric: tabular-nums; min-width: 260px; }
+  #slider { flex: 1 1 200px; accent-color: var(--accent); }
+  #overview, #detail { width: 100%; cursor: pointer; }
+  #hover { min-height: 40px; font-variant-numeric: tabular-nums; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 6px 0; }
+  .sw { display: inline-block; width: 12px; height: 12px; border-radius: 2px; vertical-align: -2px; margin-right: 4px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  td, th { padding: 2px 4px; text-align: right; border-bottom: 1px solid var(--line); }
+  td:first-child, th:first-child { text-align: left; color: var(--muted); font-weight: 400; }
+  .note { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+  kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>圧力分布ビューア</h1>
+  <div class="group"><label for="rec">収録</label><select id="rec"></select></div>
+  <div class="group"><label for="mode">右の図</label>
+    <select id="mode"><option value="clean">補間後</option><option value="zero">補間後 − ゼロ点 (モデルへの入力の元)</option></select></div>
+  <div class="group"><label for="scale">色の範囲</label>
+    <select id="scale"><option value="auto">この収録の 99.5%</option><option value="fixed">0〜上限 (3155)</option></select></div>
+  <div class="group"><label for="orient">向き</label>
+    <select id="orient"><option value="h">8 行 × 14 列 (データの並び)</option><option value="v">14 × 8 (90° 回転)</option></select></div>
+  <label class="chk"><input type="checkbox" id="outline" checked>生の値に検出の枠</label>
+  <span id="status">読み込み中…</span>
+</header>
+<main>
+  <div id="feet"></div>
+  <div id="below">
+    <div class="card">
+      <div id="transport">
+        <button id="prevEv" title="前の異常 (P)">⏮</button>
+        <button id="prevS" title="1 サンプル戻る (←)">◀</button>
+        <button id="play" title="再生 / 停止 (Space)">▶</button>
+        <button id="nextS" title="1 サンプル進む (→)">▶|</button>
+        <button id="nextEv" title="次の異常 (N)">⏭</button>
+        <select id="speed" title="再生速度">
+          <option value="0.1">0.1×</option><option value="0.25">0.25×</option><option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+        <span id="time"></span>
+        <input type="range" id="slider" min="0" max="1000" step="1" value="0">
+      </div>
+      <canvas id="overview" height="150"></canvas>
+      <div class="group" style="margin:8px 0 4px">
+        <label for="win">拡大表示の幅</label>
+        <select id="win"><option value="2">2 秒</option><option value="10" selected>10 秒</option><option value="30">30 秒</option></select>
+        <span class="note" style="margin:0">線: 圧力の合計 (灰 = 生の値, 色 = 右の図の値)。下の帯: 検出したセルの数 (色は種類)</span>
+      </div>
+      <canvas id="detail" height="190"></canvas>
+      <p class="note"><kbd>Space</kbd> 再生 / 停止　<kbd>←</kbd><kbd>→</kbd> 1 サンプル　<kbd>Shift</kbd>+<kbd>←</kbd><kbd>→</kbd> 1 秒　<kbd>N</kbd> / <kbd>P</kbd> 次 / 前の異常　図をクリックでその時刻へ</p>
+    </div>
+    <div class="card">
+      <h3>セルの値</h3>
+      <div id="hover" class="note" style="margin:0">図の上にマウスを置くと表示します</div>
+      <h3 style="margin-top:10px">検出の種類 (「次の異常」で探す種類)</h3>
+      <div class="legend" id="legend"></div>
+      <div id="colorbars"></div>
+      <h3 style="margin-top:10px">この収録の集計</h3>
+      <div id="summary"></div>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+// ---- 定数 (scripts/view_pressure.py と同じ値) ----
+const ROWS = 8, COLS = 14, NC = ROWS * COLS, FEET = ["FL", "FR"];
+const SAT = 1, FLOOR = 2, SPIKE = 4, FRAME = 8, STUCK = 16, LDROP = 32, LLIFT = 64;
+const FOOT_NAME = { FL: "左足 (FL)", FR: "右足 (FR)" };
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const TYPES = [  // 表示の優先順 (上ほど優先)
+  { key: "frame", bit: FRAME, label: "サンプル全体の乱れ", color: css("--frame") },
+  { key: "spike", bit: SPIKE, label: "一瞬のノイズ", color: css("--spike") },
+  { key: "llift", bit: LLIFT, label: "線の浮き", color: css("--llift") },
+  { key: "ldrop", bit: LDROP, label: "線の欠落", color: css("--ldrop") },
+  { key: "floor", bit: FLOOR, label: "欠落 (無負荷より低い)", color: css("--floor") },
+  { key: "sat", bit: SAT, label: "振り切れ", color: css("--sat") },
+  { key: "stuck", bit: STUCK, label: "張り付き (常に補間)", color: css("--stuck") },
+];
+const FOOT_COLOR = { FL: css("--fl"), FR: css("--fr") };
+
+// viridis (9 点から補間した 256 色)
+const LUT = (() => {
+  const s = ["#440154", "#472d7b", "#3b528b", "#2c728e", "#21918c", "#28ae80", "#5ec962", "#addc30", "#fde725"]
+    .map(h => [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16)));
+  const out = [];
+  for (let i = 0; i < 256; i++) {
+    const x = i / 255 * (s.length - 1), k = Math.min(Math.floor(x), s.length - 2), f = x - k;
+    out.push(`rgb(${s[k].map((v, j) => Math.round(v + (s[k + 1][j] - v) * f)).join(",")})`);
+  }
+  return out;
+})();
+
+// ---- 状態 ----
+const $ = id => document.getElementById(id);
+let D = null;            // 読み込んだ収録
+let T = 0;               // 表示中の時刻 [s]
+let playing = false, lastTs = null;
+let enabledTypes = FRAME | SPIKE | FLOOR | SAT | LDROP | LLIFT;   // 「次の異常」で数える種類 (張り付きは既定で数えない)
+let hoverCell = null;    // {foot, cell}
+const ui = {};           // 足ごとの canvas
+
+// ---- データの読み込み ----
+async function loadList() {
+  const r = await fetch("api/list");
+  const j = await r.json();
+  const sel = $("rec");
+  const groups = { train: "学習", test: "テスト", unused: "使わない (config の train_ids / test_ids の外)" };
+  for (const [u, name] of Object.entries(groups)) {
+    const items = j.recordings.filter(x => x.usage === u);
+    if (!items.length) continue;
+    const og = document.createElement("optgroup"); og.label = name;
+    for (const x of items) { const o = document.createElement("option"); o.value = x.id; o.textContent = `${x.id} (${x.folder})`; og.appendChild(o); }
+    sel.appendChild(og);
+  }
+  const first = j.initial || (j.recordings.find(x => x.usage === "test") || j.recordings[0]).id;
+  sel.value = first;
+  await loadRecording(first);
+}
+
+async function loadRecording(id) {
+  setStatus(`${id} を前処理しています…`);
+  stop();
+  let buf;
+  try {
+    const r = await fetch("api/data?id=" + encodeURIComponent(id));
+    if (!r.ok) throw new Error(await r.text());
+    buf = await r.arrayBuffer();
+  } catch (e) { setStatus(`読み込みに失敗しました: ${e.message}`, true); return; }
+  const headLen = new DataView(buf).getUint32(0, true);
+  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, headLen)));
+  const base = 4 + headLen, arr = {};
+  const ctor = { float32: Float32Array, uint16: Uint16Array, uint8: Uint8Array };
+  for (const a of meta.arrays) arr[a.name] = new ctor[a.dtype](buf, base + a.offset, a.length);
+  D = { meta, feet: {} };
+  for (const f of FEET) {
+    const m = meta.feet[f];
+    const zero = m.zero ? Float32Array.from(m.zero) : new Float32Array(NC);
+    const ft = { ...m, t: arr[f + ".t"], raw: arr[f + ".raw"], clean: arr[f + ".clean"], code: arr[f + ".code"], zero };
+    ft.sumRaw = new Float32Array(m.n); ft.sumClean = new Float32Array(m.n); ft.sumZero = new Float32Array(m.n);
+    for (let i = 0; i < m.n; i++) {
+      let a = 0, b = 0, c = 0;
+      for (let k = 0, o = i * NC; k < NC; k++, o++) { a += ft.raw[o]; b += ft.clean[o]; c += Math.max(0, ft.clean[o] - zero[k]); }
+      ft.sumRaw[i] = a; ft.sumClean[i] = b; ft.sumZero[i] = c;
+    }
+    D.feet[f] = ft;
+  }
+  D.tEnd = Math.max(...FEET.map(f => D.feet[f].t[D.feet[f].n - 1]));
+  computeScales();
+  computeEvents();
+  buildFeet();
+  buildSummary();
+  T = 0;
+  $("slider").max = Math.round(D.tEnd * 1000);
+  setStatus(`${id} (被験者 ${meta.subject}) — FL ${meta.feet.FL.n} / FR ${meta.feet.FR.n} サンプル, 約 ${meta.feet.FL.fps} Hz`);
+  layout();
+}
+
+function setStatus(s, err) { const el = $("status"); el.textContent = s; el.className = err ? "err" : ""; }
+
+// ---- 色の範囲 ----
+function percentile(arrs, q) {
+  const xs = [];
+  for (const a of arrs) { const step = Math.max(1, Math.floor(a.length / 200000)); for (let i = 0; i < a.length; i += step) xs.push(a[i]); }
+  xs.sort((a, b) => a - b);
+  return xs[Math.min(xs.length - 1, Math.floor(q * xs.length))];
+}
+function computeScales() {
+  const cleans = FEET.map(f => D.feet[f].clean);
+  D.autoHi = Math.max(1, percentile(cleans, 0.995));
+  D.autoLo = percentile(cleans, 0.01);
+  const zs = FEET.map(f => { const ft = D.feet[f], step = 7, out = [];
+    for (let o = 0; o < ft.clean.length; o += step) out.push(Math.max(0, ft.clean[o] - ft.zero[o % NC])); return out; });
+  D.autoZeroHi = Math.max(1, percentile(zs, 0.995));
+  D.fixedHi = Math.max(3155, ...FEET.map(f => D.feet[f].max_raw));
+  D.fixedZeroHi = D.fixedHi - Math.min(...FEET.map(f => { const z = D.feet[f].zero; let s = 0; for (const v of z) s += v; return s / NC; }));
+}
+function scaleFor(kind) {  // kind: "raw" (生の値と補間後) / "zero"
+  const auto = $("scale").value === "auto";
+  if (kind === "zero") return [0, auto ? D.autoZeroHi : D.fixedZeroHi];
+  return auto ? [D.autoLo, D.autoHi] : [0, D.fixedHi];
+}
+const colorOf = (v, lo, hi) => LUT[Math.max(0, Math.min(255, Math.round((v - lo) / (hi - lo || 1) * 255)))];
+
+// ---- 異常 (「次の異常」のための区間の始まり) ----
+function effBits(code) {  // 張り付いたセルの振り切れは「張り付き」として数える (常に補間されるので既定では数えない)
+  return code & STUCK ? (code & ~SAT) : code;
+}
+const PRI = TYPES.map(t => t.bit);
+function computeEvents() {
+  const starts = [];
+  for (const f of FEET) {
+    const ft = D.feet[f];
+    ft.count = new Uint16Array(ft.n);       // 数える種類のセル数
+    ft.dom = new Uint8Array(ft.n);          // 一番優先度の高い種類のビット
+    let prev = 0;
+    for (let i = 0; i < ft.n; i++) {
+      let c = 0, dp = PRI.length;
+      for (let k = 0, o = i * NC; k < NC; k++, o++) {
+        const e = effBits(ft.code[o]) & enabledTypes;
+        if (e) { c++; for (let p = 0; p < dp; p++) if (e & PRI[p]) { dp = p; break; } }
+      }
+      ft.count[i] = c; ft.dom[i] = dp < PRI.length ? PRI[dp] : 0;
+      if (c && !prev) starts.push(ft.t[i]);
+      prev = c;
+    }
+  }
+  D.events = Float64Array.from(starts).sort();
+}
+
+// ---- 足ごとの図 ----
+function buildFeet() {
+  const box = $("feet"); box.innerHTML = "";
+  for (const f of FEET) {
+    const div = document.createElement("div"); div.className = "foot";
+    div.innerHTML = `<h2><span style="color:${FOOT_COLOR[f]}">${FOOT_NAME[f]}</span><span class="stat" id="st-${f}"></span></h2>
+      <div class="maps">
+        <div class="map"><span>生の値</span><canvas id="c-${f}-raw"></canvas></div>
+        <div class="map"><span id="lab-${f}">補間後</span><canvas id="c-${f}-proc"></canvas></div>
+        <div class="map"><span>検出したセル</span><canvas id="c-${f}-det"></canvas></div>
+      </div>`;
+    box.appendChild(div);
+    ui[f] = { raw: $(`c-${f}-raw`), proc: $(`c-${f}-proc`), det: $(`c-${f}-det`) };
+    for (const cv of Object.values(ui[f])) {
+      cv.addEventListener("mousemove", ev => { hoverCell = { foot: f, cell: cellAt(cv, ev) }; drawMaps(); });
+      cv.addEventListener("mouseleave", () => { hoverCell = null; drawMaps(); });
+    }
+  }
+}
+
+function geom() {
+  const v = $("orient").value === "v";
+  const gr = v ? COLS : ROWS, gc = v ? ROWS : COLS;   // 表示の行数・列数
+  const avail = $("feet").clientWidth;
+  const pad = 22;                                     // 行・列の番号の余白
+  // 横向きは足を縦に並べ (1 段に 3 枚)、縦向きは左右の足を横に並べる (1 段に 6 枚)
+  const perRow = v && avail > 900 ? 6 : 3;
+  const footsPerRow = perRow / 3;
+  const inner = avail / footsPerRow - 24 - 20 - (footsPerRow - 1) * 12;
+  let cs = Math.floor((inner / 3 - pad) / gc);
+  cs = Math.max(8, Math.min(cs, v ? 30 : 40, Math.floor((window.innerHeight * 0.5) / (gr * (v ? 1 : 2)))));
+  return { v, gr, gc, cs, pad, w: pad + gc * cs, h: pad + gr * cs };
+}
+function cellPos(g, cell) {  // セル番号 → 表示の (行, 列)
+  const r = Math.floor(cell / COLS), c = cell % COLS;
+  return g.v ? [c, ROWS - 1 - r] : [r, c];
+}
+function cellAt(cv, ev) {
+  const g = D.geom, rect = cv.getBoundingClientRect();
+  const x = ev.clientX - rect.left - g.pad, y = ev.clientY - rect.top - g.pad;
+  const dc = Math.floor(x / g.cs), dr = Math.floor(y / g.cs);
+  if (dc < 0 || dr < 0 || dc >= g.gc || dr >= g.gr) return null;
+  const [r, c] = g.v ? [ROWS - 1 - dc, dr] : [dr, dc];
+  return r * COLS + c;
+}
+
+function sampleIndex(ft, t) {  // t 以下で最後のサンプル
+  let lo = 0, hi = ft.n - 1;
+  if (t <= ft.t[0]) return 0;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (ft.t[m] <= t) lo = m; else hi = m - 1; }
+  return lo;
+}
+
+function typeOf(code) { const e = effBits(code); for (const ty of TYPES) if (e & ty.bit) return ty; return null; }
+
+function drawGrid(cv, g, valueAt, lo, hi, outline, codeAt) {
+  const dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(g.w * dpr)) { cv.width = Math.round(g.w * dpr); cv.height = Math.round(g.h * dpr); cv.style.width = g.w + "px"; cv.style.height = g.h + "px"; }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, g.w, g.h);
+  ctx.fillStyle = css("--muted"); ctx.font = "10px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  // 行・列の番号 (データの行 r / 列 c。縦向きでは列が上、行が左に来る)
+  for (let i = 0; i < g.gc; i++) if (g.cs >= 14 || i % 2 === 0) ctx.fillText(g.v ? ROWS - 1 - i : i, g.pad + (i + 0.5) * g.cs, g.pad / 2);
+  for (let i = 0; i < g.gr; i++) if (g.cs >= 14 || i % 2 === 0) ctx.fillText(i, g.pad / 2, g.pad + (i + 0.5) * g.cs);
+  for (let k = 0; k < NC; k++) {
+    const [r, c] = cellPos(g, k), x = g.pad + c * g.cs, y = g.pad + r * g.cs;
+    ctx.fillStyle = valueAt(k, lo, hi);
+    ctx.fillRect(x, y, g.cs - 1, g.cs - 1);
+    if (outline) {
+      const ty = typeOf(codeAt(k));
+      if (ty) { ctx.strokeStyle = ty.color; ctx.lineWidth = 2; ctx.strokeRect(x + 1, y + 1, g.cs - 3, g.cs - 3); }
+    }
+  }
+  if (hoverCell && hoverCell.cell != null && cv.id.startsWith(`c-${hoverCell.foot}`)) {
+    const [r, c] = cellPos(g, hoverCell.cell);
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.strokeRect(g.pad + c * g.cs - 0.5, g.pad + r * g.cs - 0.5, g.cs, g.cs);
+  }
+}
+
+function drawMaps() {
+  if (!D) return;
+  const g = D.geom, mode = $("mode").value, outline = $("outline").checked;
+  const [lo, hi] = scaleFor("raw"), [zlo, zhi] = scaleFor("zero");
+  for (const f of FEET) {
+    const ft = D.feet[f], i = sampleIndex(ft, T), o = i * NC;
+    const codeAt = k => ft.code[o + k];
+    drawGrid(ui[f].raw, g, (k) => colorOf(ft.raw[o + k], lo, hi), lo, hi, outline, codeAt);
+    if (mode === "zero") drawGrid(ui[f].proc, g, (k) => colorOf(Math.max(0, ft.clean[o + k] - ft.zero[k]), zlo, zhi), zlo, zhi, false, codeAt);
+    else drawGrid(ui[f].proc, g, (k) => colorOf(ft.clean[o + k], lo, hi), lo, hi, false, codeAt);
+    drawGrid(ui[f].det, g, (k) => { const ty = typeOf(ft.code[o + k]); return ty ? ty.color : "#2b2f39"; }, 0, 1, false, codeAt);
+    $(`lab-${f}`).textContent = mode === "zero" ? "補間後 − ゼロ点" : "補間後";
+    let nInv = 0; for (let k = 0; k < NC; k++) if (ft.code[o + k]) nInv++;
+    const sum = mode === "zero" ? ft.sumZero[i] : ft.sumClean[i];
+    $(`st-${f}`).textContent = `サンプル ${i} (t = ${ft.t[i].toFixed(3)} s)　合計 生 ${Math.round(ft.sumRaw[i])} → ${mode === "zero" ? "ゼロ点基準" : "補間後"} ${Math.round(sum)}　補間したセル ${nInv} / ${NC}`;
+  }
+  drawHover();
+}
+
+function drawHover() {
+  const el = $("hover");
+  if (!D || !hoverCell || hoverCell.cell == null) { el.innerHTML = "図の上にマウスを置くと表示します"; return; }
+  const f = hoverCell.foot, k = hoverCell.cell, ft = D.feet[f], i = sampleIndex(ft, T), o = i * NC;
+  const code = ft.code[o + k], kinds = TYPES.filter(ty => code & ty.bit).map(ty => `<span class="sw" style="background:${ty.color}"></span>${ty.label}`);
+  el.innerHTML = `<b style="color:${FOOT_COLOR[f]}">${f}</b> P${k + 1} (行 ${Math.floor(k / COLS)}, 列 ${k % COLS})<br>
+    生の値 ${ft.raw[o + k]} → 補間後 ${ft.clean[o + k]}　ゼロ点 ${ft.zero[k].toFixed(0)} → ゼロ点基準 ${Math.max(0, ft.clean[o + k] - ft.zero[k]).toFixed(0)}<br>
+    ${kinds.length ? "検出: " + kinds.join("　") : "検出なし"}`;
+}
+
+// ---- 時系列 ----
+function setupCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth;
+  if (!cv._h) cv._h = cv.height;   // HTML の height 属性 (CSS ピクセル)
+  cv.width = Math.round(w * dpr); cv.height = Math.round(cv._h * dpr); cv.style.height = cv._h + "px"; cv._dpr = dpr;
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return [ctx, w, cv._h];
+}
+
+function drawSeries(cv, t0, t1) {
+  const [ctx, w, h] = setupCanvas(cv);
+  ctx.fillStyle = css("--panel"); ctx.fillRect(0, 0, w, h);
+  const mode = $("mode").value, laneH = (h - 16) / 2, lineH = laneH * 0.68, stripH = laneH * 0.24;   // 下の 16 px は時刻の目盛り
+  const X = t => (t - t0) / (t1 - t0) * w;
+  FEET.forEach((f, li) => {
+    const ft = D.feet[f], y0 = li * laneH, sum = mode === "zero" ? ft.sumZero : ft.sumClean;
+    const i0 = Math.max(0, sampleIndex(ft, t0) - 1), i1 = Math.min(ft.n - 1, sampleIndex(ft, t1) + 1);
+    let ymax = 1;
+    for (let i = i0; i <= i1; i++) ymax = Math.max(ymax, ft.sumRaw[i], sum[i]);
+    const Y = v => y0 + 14 + (lineH - 14) * (1 - v / ymax);
+    // 列ごとに最小・最大をまとめて描く (サンプルが画素より多いとき)
+    const series = (arr, color) => {
+      ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.beginPath();
+      if (i1 - i0 > w * 2) {
+        let col = -1, mn = 0, mx = 0;
+        for (let i = i0; i <= i1; i++) {
+          const c = Math.floor(X(ft.t[i]));
+          if (c !== col) { if (col >= 0) { ctx.moveTo(col + 0.5, Y(mn)); ctx.lineTo(col + 0.5, Y(mx) - 0.5); } col = c; mn = mx = arr[i]; }
+          else { mn = Math.min(mn, arr[i]); mx = Math.max(mx, arr[i]); }
+        }
+        if (col >= 0) { ctx.moveTo(col + 0.5, Y(mn)); ctx.lineTo(col + 0.5, Y(mx) - 0.5); }
+      } else {
+        for (let i = i0; i <= i1; i++) { const x = X(ft.t[i]), y = Y(arr[i]); i === i0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
+      }
+      ctx.stroke();
+    };
+    series(ft.sumRaw, "#7d8494");
+    series(sum, FOOT_COLOR[f]);
+    // 検出したセルの帯 (高さ = 数, 色 = 種類)
+    const sy = y0 + lineH + 4;
+    ctx.fillStyle = "#23262e"; ctx.fillRect(0, sy, w, stripH);
+    let col = -1, best = 0, dom = 0;
+    const flush = () => { if (col >= 0 && best) { const ty = TYPES.find(x => x.bit === dom); ctx.fillStyle = ty ? ty.color : "#fff";
+      const hh = Math.max(2, stripH * Math.min(1, Math.sqrt(best / NC) * 1.6)); ctx.fillRect(col, sy + stripH - hh, Math.max(1, (i1 - i0 > w * 2) ? 1 : w / (i1 - i0 + 1)), hh); } };
+    for (let i = i0; i <= i1; i++) {
+      const c = Math.floor(X(ft.t[i]));
+      if (c !== col) { flush(); col = c; best = 0; dom = 0; }
+      if (ft.count[i] > best) { best = ft.count[i]; dom = ft.dom[i]; }
+    }
+    flush();
+    ctx.fillStyle = FOOT_COLOR[f]; ctx.font = "11px system-ui"; ctx.textAlign = "left"; ctx.textBaseline = "top";
+    ctx.fillText(`${f}  合計の最大 ${Math.round(ymax)}`, 6, y0 + 2);
+  });
+  // 時刻の目盛り
+  ctx.fillStyle = css("--muted"); ctx.font = "10px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+  const span = t1 - t0, steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120];
+  const st = steps.find(s => span / s <= 12) || 300;
+  for (let t = Math.ceil(t0 / st) * st; t <= t1; t += st) { const x = X(t); ctx.fillRect(x, h - 12, 1, 3); ctx.fillText(`${+t.toFixed(1)} s`, x, h); }
+  // 現在の時刻
+  ctx.fillStyle = "#ffffff"; ctx.fillRect(Math.round(X(T)), 0, 1, h - 14);
+}
+
+function drawTimelines() {
+  if (!D) return;
+  drawSeries($("overview"), 0, D.tEnd);
+  const w = +$("win").value;
+  let a = T - w / 2, b = T + w / 2;
+  if (a < 0) { b -= a; a = 0; } if (b > D.tEnd) { a -= b - D.tEnd; b = D.tEnd; a = Math.max(0, a); }
+  D.detailRange = [a, b];
+  drawSeries($("detail"), a, b);
+}
+
+// ---- 時刻の移動 ----
+function setTime(t) {
+  if (!D) return;
+  T = Math.max(0, Math.min(D.tEnd, t));
+  $("slider").value = Math.round(T * 1000);
+  const ev = D.events, n = ev.length;
+  let k = 0; while (k < n && ev[k] <= T + 1e-6) k++;
+  $("time").textContent = `t = ${T.toFixed(3)} / ${D.tEnd.toFixed(1)} s　異常の区間 ${k} / ${n}`;
+  drawMaps(); drawTimelines();
+}
+function stepSample(dir) {
+  const cands = FEET.map(f => { const ft = D.feet[f], i = sampleIndex(ft, T);
+    if (dir > 0) return i + 1 < ft.n ? ft.t[i + 1] : Infinity;
+    return ft.t[i] < T - 1e-6 ? ft.t[i] : (i > 0 ? ft.t[i - 1] : -Infinity); });
+  const t = dir > 0 ? Math.min(...cands) : Math.max(...cands);
+  if (isFinite(t)) setTime(t);
+}
+function jumpEvent(dir) {
+  const ev = D.events;
+  if (!ev.length) { setStatus("選んだ種類の異常はこの収録にありません"); return; }
+  let t = null;
+  if (dir > 0) { for (const e of ev) if (e > T + 1e-6) { t = e; break; } }
+  else { for (let i = ev.length - 1; i >= 0; i--) if (ev[i] < T - 1e-6) { t = ev[i]; break; } }
+  if (t != null) setTime(t);
+}
+function play() { playing = true; lastTs = null; $("play").textContent = "⏸"; requestAnimationFrame(tick); }
+function stop() { playing = false; $("play").textContent = "▶"; }
+function tick(ts) {
+  if (!playing) return;
+  if (lastTs != null) { const t = T + (ts - lastTs) / 1000 * +$("speed").value; if (t >= D.tEnd) { setTime(D.tEnd); stop(); return; } setTime(t); }
+  lastTs = ts; requestAnimationFrame(tick);
+}
+function seekFromCanvas(cv, ev, range) {
+  const rect = cv.getBoundingClientRect(), x = (ev.clientX - rect.left) / rect.width;
+  setTime(range[0] + x * (range[1] - range[0]));
+}
+
+// ---- 凡例・集計 ----
+function buildLegend() {
+  const el = $("legend"); el.innerHTML = "";
+  for (const ty of TYPES) {
+    const lab = document.createElement("label"); lab.className = "chk";
+    lab.innerHTML = `<input type="checkbox" ${enabledTypes & ty.bit ? "checked" : ""}><span class="sw" style="background:${ty.color}"></span>${ty.label}`;
+    lab.querySelector("input").addEventListener("change", e => { enabledTypes = e.target.checked ? enabledTypes | ty.bit : enabledTypes & ~ty.bit; if (D) { computeEvents(); setTime(T); } });
+    el.appendChild(lab);
+  }
+}
+function colorbar(label, lo, hi) {
+  const stops = [0, 0.25, 0.5, 0.75, 1].map(p => `${LUT[Math.round(p * 255)]} ${p * 100}%`).join(",");
+  return `<div class="note" style="margin:4px 0 0">${label}</div>
+    <div style="height:10px;border-radius:3px;background:linear-gradient(90deg,${stops})"></div>
+    <div class="note" style="display:flex;justify-content:space-between;margin:0"><span>${Math.round(lo)}</span><span>${Math.round(hi)}</span></div>`;
+}
+function drawColorbars() {
+  if (!D) return;
+  const [lo, hi] = scaleFor("raw");
+  let s = colorbar("色: 生の値・補間後", lo, hi);
+  if ($("mode").value === "zero") { const [a, b] = scaleFor("zero"); s += colorbar("色: 補間後 − ゼロ点", a, b); }
+  $("colorbars").innerHTML = s;
+}
+function buildSummary() {
+  const m = D.meta, pct = v => (v * 100).toFixed(2) + "%";
+  const row = (name, fn) => `<tr><td>${name}</td>${FEET.map(f => `<td>${fn(m.feet[f])}</td>`).join("")}</tr>`;
+  const cells = a => a.length ? a.map(i => "P" + (i + 1)).join(", ") : "なし";
+  $("summary").innerHTML = `<table>
+    <tr><th></th>${FEET.map(f => `<th style="color:${FOOT_COLOR[f]}">${f}</th>`).join("")}</tr>
+    ${row("サンプル数", x => x.n)}
+    ${row("サンプリング", x => x.fps + " Hz")}
+    ${row("補間したセル", x => pct(x.info.invalid_ratio))}
+    ${row("　振り切れ", x => pct(x.info.saturated_ratio))}
+    ${row("　欠落 (無負荷より低い)", x => pct(x.info.dropout_ratio))}
+    ${row("　線の欠落", x => pct(x.info.line_drop_ratio ?? 0))}
+    ${row("　線の浮き", x => pct(x.info.line_lift_ratio ?? 0))}
+    ${row("　一瞬のノイズ", x => pct(x.info.spike_ratio))}
+    ${row("全体の乱れ (サンプル)", x => x.info.bad_frames)}
+    ${row("張り付いたセル", x => cells(x.stuck))}
+    ${row("半分以上で異常なセル", x => x.info.persistent_cells.length ? x.info.persistent_cells.map(i => "P" + i).join(", ") : "なし")}
+    ${row("ゼロ点の中央値", x => x.zero ? Math.round([...x.zero].sort((a, b) => a - b)[56]) : "なし")}
+  </table>
+  <p class="note">ゼロ点 (無負荷の値): ${m.a0 ? "机置きデータ " + m.a0 : "机置きデータなし (欠落は判定しない)"}<br>
+  張り付いたセル: ${m.stuck_source}<br>
+  値はセンサーのサンプル単位 (mocap の 100 Hz に揃える前)。モデルには、この「補間後 − ゼロ点」を T ポーズの圧力の合計で割り、正規化した値が入ります。</p>`;
+}
+
+// ---- レイアウトとイベント ----
+function layout() {
+  if (!D) return;
+  D.geom = geom();
+  drawColorbars();
+  setTime(T);
+}
+$("rec").addEventListener("change", e => loadRecording(e.target.value));
+for (const id of ["mode", "scale", "orient", "outline", "win"]) $(id).addEventListener("change", layout);
+$("slider").addEventListener("input", e => setTime(+e.target.value / 1000));
+$("play").addEventListener("click", () => playing ? stop() : play());
+$("prevS").addEventListener("click", () => { stop(); stepSample(-1); });
+$("nextS").addEventListener("click", () => { stop(); stepSample(1); });
+$("prevEv").addEventListener("click", () => { stop(); jumpEvent(-1); });
+$("nextEv").addEventListener("click", () => { stop(); jumpEvent(1); });
+let dragging = null;   // {cv, range} ドラッグ中の図と、押したときの時刻の範囲 (拡大表示は時刻に合わせて動くため固定する)
+for (const id of ["overview", "detail"]) {
+  const cv = $(id);
+  cv.addEventListener("mousedown", e => {
+    if (!D) return;
+    stop();
+    dragging = { cv, range: id === "overview" ? [0, D.tEnd] : D.detailRange.slice() };
+    seekFromCanvas(cv, e, dragging.range);
+  });
+}
+window.addEventListener("mousemove", e => { if (dragging) seekFromCanvas(dragging.cv, e, dragging.range); });
+window.addEventListener("mouseup", () => { dragging = null; });
+window.addEventListener("resize", layout);
+window.addEventListener("keydown", e => {
+  if (!D || e.target.tagName === "SELECT" || e.target.tagName === "INPUT" && e.target.type !== "range") return;
+  if (e.key === " ") { e.preventDefault(); playing ? stop() : play(); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); stop(); e.shiftKey ? setTime(T + 1) : stepSample(1); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); stop(); e.shiftKey ? setTime(T - 1) : stepSample(-1); }
+  else if (e.key === "n" || e.key === "N") { stop(); jumpEvent(1); }
+  else if (e.key === "p" || e.key === "P") { stop(); jumpEvent(-1); }
+});
+buildLegend();
+loadList().catch(e => setStatus("サーバーに接続できません: " + e.message, true));
+</script>
+</body>
+</html>

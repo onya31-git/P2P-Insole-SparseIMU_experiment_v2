@@ -84,6 +84,7 @@ build/
 *.html
 !mesh_viewer.html
 !realtime/viewer.html
+!scripts/view_pressure.html
 *.js
 !visualize.html
 
