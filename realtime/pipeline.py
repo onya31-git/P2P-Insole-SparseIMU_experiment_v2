@@ -11,7 +11,10 @@
       → IMU の取り付け向きの補正・圧力の体重基準化・正規化 (stats.json)
       → 直近 window フレームで推論し、delay フレーム前の推定を出力     scripts/realtime_sim.py と同じ方式
         (前回の窓の推定と線形に混ぜて、推論ごとのつなぎ目をなめらかにする)
-      → SMPL の順運動学 (関節位置・メッシュ変形用の変換行列)
+        推論は infer() で、届いた分をまとめて取り込んでから 1 回だけ行う。処理が遅れて
+        サンプルがたまったときは、その間のフレームを 1 回の推論でまとめて出力し、遅れを取り戻す
+      → SMPL の順運動学 (関節位置・メッシュ変形用の変換行列)。5 フレーム程度なので CPU で計算する
+        (GPU では小さな計算を順に呼ぶ待ち時間の方が大きい)
 
 状態: wait (全デバイスの受信待ち) → [desk (机置き)] → ready (T ポーズの開始待ち) → tpose → run
       run 中も request_tpose() で T ポーズのキャリブレーションをやり直せる。
@@ -194,7 +197,7 @@ class RealtimePipeline:
         self.gender = subj.get('gender', 'neutral')
         self.betas = torch.tensor(betas, dtype=torch.float32, device=device)[None]
         self.bank = SMPLBank(config, device)
-        self.J_rest = self.bank.rest_joints(self.betas, [self.gender])            # [1, 24, 3]
+        self.J_rest = self.bank.rest_joints(self.betas, [self.gender]).cpu()      # [1, 24, 3] (順運動学は CPU)
 
         # --- 時計のずれ・机置きデータ ---
         self.clock_shift = resolve_clock_shift(rt.get('clock_shift_sec', 'auto'), paths, self.subject, log)
@@ -236,6 +239,15 @@ class RealtimePipeline:
         self.message = 'デバイスからの受信を待っています'
         self._tpose_requested = False
 
+        # 最初の推論は CUDA の初期化で 1 秒ほどかかり、その間に届かなかった部位を途切れたとみなしてしまうので、先に 1 回回す
+        with torch.no_grad():
+            z = lambda *shape: torch.zeros((1, self.W) + shape, device=device)  # noqa: E731
+            C = pclean.input_channels(self.pc)
+            self.model(z(NUM_PRESSURE, C), z(NUM_PRESSURE, C), z(len(IMU_ORDER), 6), self.betas)
+            R = torch.eye(3).expand(1, self.J_rest.shape[1], 3, 3)
+            self.bank.forward_kinematics(R, self.J_rest)
+            matrix_to_axis_angle(R)
+
         log(f"[pipeline] 被験者 {self.subject} ({self.gender}), 窓 {self.W} / 遅延 {self.delay} / "
             f"推論間隔 {self.hop} フレーム, device {device}")
         log("[pipeline] 時計のずれの補正 [s]: " + ", ".join(f"{p} {v:+.2f}" for p, v in self.clock_shift.items()))
@@ -263,8 +275,12 @@ class RealtimePipeline:
     # ------------------------------------------------------------------
     # サンプルの入力
     # ------------------------------------------------------------------
-    def push(self, s):
-        """Sample を 1 つ処理し、出力 (推論結果のまとまり) のリストを返す。"""
+    def push(self, s, infer=True):
+        """
+        Sample を 1 つ処理し、出力 (推論結果のまとまり) のリストを返す。
+        infer=False なら取り込むだけで推論しない (戻り値は空)。届いたサンプルをすべて push したあと
+        infer() を 1 回呼ぶと、処理が遅れてサンプルがたまっていても推論は 1 回で済む。
+        """
         if self.state == 'wait':
             self.seen.add(s.part)
             if len(self.seen) < len(PARTS):
@@ -319,11 +335,21 @@ class RealtimePipeline:
                                 f"{max(0, need - len(self.tpose_buf)) / FPS:.0f} 秒)")
                 if len(self.tpose_buf) >= need:
                     self._finish_tpose()
-            elif self.state == 'run':
+            elif self.state == 'run' and infer:
                 out = self._maybe_infer()
                 if out is not None:
                     outputs.append(out)
         return outputs
+
+    def infer(self):
+        """
+        push(..., infer=False) で取り込んだフレームについて、前回の出力から hop フレーム以上進んでいれば
+        最新の窓で 1 回だけ推論し、その間のフレームをまとめて出力する。戻り値は出力のリスト (0 か 1 個)。
+        """
+        if self.state != 'run':
+            return []
+        out = self._maybe_infer()
+        return [] if out is None else [out]
 
     def _after_static(self):
         if not self.enabled or self.skip_tpose:
@@ -472,16 +498,16 @@ class RealtimePipeline:
         with torch.no_grad():
             f32 = lambda x: torch.as_tensor(x, dtype=torch.float32, device=dev)[None]  # noqa: E731
             trans, pose6d, contact, _ = self.model(f32(lp), f32(rp), f32(imu), self.betas)
-            trans, pose6d, contact = trans[0], pose6d[0], torch.sigmoid(contact[0])
-            idx = torch.arange(first - k0, target - k0 + 1, device=dev)
+            # 以降 (つなぎ目の混合・順運動学) は数フレーム分の小さな計算なので CPU で行う
+            trans, pose6d, contact = trans[0].cpu(), pose6d[0].cpu(), torch.sigmoid(contact[0]).cpu()
+            idx = torch.arange(first - k0, target - k0 + 1)
             tr, p6, c = trans[idx], pose6d[idx], contact[idx]
             if self.crossfade and self.prev is not None:
                 pk0, ptr, pp6, pc = self.prev
-                ks = torch.arange(first, target + 1, device=dev)
+                ks = torch.arange(first, target + 1)
                 n = len(ks)
                 ok = (ks >= pk0) & (ks < pk0 + self.W)
-                alpha = torch.where(ok, torch.arange(1, n + 1, device=dev, dtype=torch.float32) / n,
-                                    torch.ones(n, device=dev))
+                alpha = torch.where(ok, torch.arange(1, n + 1, dtype=torch.float32) / n, torch.ones(n))
                 pi = (ks - pk0).clamp(0, self.W - 1)
                 a = alpha[:, None]
                 tr = (1 - a) * ptr[pi] + a * tr
@@ -495,8 +521,6 @@ class RealtimePipeline:
             t_j = J - (G @ self.J_rest[0][None, :, :, None])[..., 0]
             A = torch.cat([G, t_j[..., None]], dim=-1)                               # [n, 24, 3, 4]
             aa = matrix_to_axis_angle(R).reshape(len(R), -1)
-            if dev.type == 'cuda':
-                torch.cuda.synchronize()
         self.infer_ms.append((time.perf_counter() - t_start) * 1000)
         self.last_emitted = target
 

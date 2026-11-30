@@ -157,8 +157,10 @@ def main():
                     continue
                 if recorder is not None:
                     recorder.write(it)
-                for out in pipeline.push(it):
-                    handle(out)
+                pipeline.push(it, infer=False)
+            # 届いた分をすべて取り込んでから推論する (処理が遅れてたまったときも推論は 1 回で、遅れを取り戻す)
+            for out in pipeline.infer():
+                handle(out)
 
             now = time.monotonic()
             if now - last_status > 0.5:
