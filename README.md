@@ -21,6 +21,7 @@ uv sync                          # .venv を作成して依存ライブラリを
 
 uv run scripts/prepare_data.py   # (生データから作り直すときのみ) data/raw → data/sensor, data/skeleton
 uv run scripts/check_bvh.py      # (任意) BVH の順運動学が CSV の関節位置を再現するか確認
+uv run scripts/fit_betas.py      # 身長・体重・ウエスト → SMPL の β (config.yaml の smpl.subjects.*.betas を更新)
 uv run scripts/fit_smpl.py       # SMPL フィッティング → data/smpl/{train,test}/*_smpl.npz, data/smpl/fit_report.txt
 uv run train.py                  # 学習        → <output_dir>/checkpoints/, <output_dir>/sync/train.json
 uv run test.py                   # 推論        → <output_dir>/results/smpl_predictions.npz (skeleton: predictions_*.csv)
@@ -40,7 +41,9 @@ uv run scripts/view_pressure.py --id D5S4T1     # インソールの圧力分布
 1. [SMPL 公式サイト](https://smpl.is.tue.mpg.de/) から SMPL のモデル (pkl) を入手し `body_models/` に置く
    (`basicmodel_m_lbs_10_207_0_v1.0.0.pkl` など。ライセンス上再配布できないため git 管理外)。
    chumpy / scipy は不要 (`utils/smpl.py` が pkl を直接読む)。
-2. `config.yaml` の `smpl.subjects` に被験者ごとの性別と β (10 次元) を書く。
+2. `config.yaml` の `smpl.subjects` に被験者ごとの性別と、身長 `height_cm` (裸足)・体重 `weight_kg`・ウエスト `waist_cm` を書き、`scripts/fit_betas.py` で β (10 次元) を推定する (`betas` の行が書き換わる。β を直接書いてもよい)。
+   SMPL のメッシュで測った身長・体重 (体積 × 985 kg/m³)・ウエスト (水平断面の凸包の周長) が実測値に合い、かつ平均体型に近い β を求める
+   (`utils/body_shape.py`。ウエストを測った高さは `smpl.body_shape.waist_level` でへそ / 最も細い位置を選ぶ)。推定結果と実測値との差は `data/smpl/betas_report.txt`。
    β はフィッティングでは固定値として使い、学習ではモデルの入力 (`body_params`) にもなる。
    **β を変えたら `scripts/fit_smpl.py --overwrite` で作り直す** (データセット読み込み時に一致を確認している)。
 3. `scripts/fit_smpl.py` を実行し、`data/smpl/fit_report.txt` で誤差を確認する
@@ -128,7 +131,8 @@ uv run run_realtime.py --replay D2S1T1    # デバイス無しの動作確認 (�
 │   ├── export_csv.py     予測結果の CSV 書き出し
 │   ├── rotation.py       回転表現の変換 (軸角 / 回転行列 / 6D / オイラー角)
 │   ├── bvh.py            BVH の読み込みと順運動学
-│   └── smpl.py           SMPL 人体モデル (順運動学・メッシュ)
+│   ├── smpl.py           SMPL 人体モデル (順運動学・メッシュ)
+│   └── body_shape.py     SMPL のメッシュの身長・体重・ウエストの計測と β の推定
 ├── realtime/             リアルタイム推定 (run_realtime.py から使う。オフラインの処理は読み込むだけ)
 │   ├── sources.py        センサーサーバー (WebSocket) からの受信 / 収録済み CSV の再生
 │   ├── pipeline.py       逐次の前処理・推論・SMPL の順運動学
@@ -137,6 +141,7 @@ uv run run_realtime.py --replay D2S1T1    # デバイス無しの動作確認 (�
 ├── scripts/
 │   ├── prepare_data.py   生データ → 学習用データの変換
 │   ├── check_bvh.py      BVH の解釈の確認 (順運動学と CSV の関節位置の比較)
+│   ├── fit_betas.py      身長・体重・ウエスト → SMPL の β の推定
 │   ├── fit_smpl.py       BVH → SMPL パラメータのフィッティング
 │   ├── realtime_sim.py   リアルタイム動作のシミュレーション (オフラインの処理は変更せず読み込むだけ)
 │   ├── export_mesh.py    推論結果のメッシュを OBJ / AMASS 形式で書き出す

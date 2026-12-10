@@ -44,31 +44,196 @@ dataset:
 smpl:
   model_dir: "body_models" # SMPL 公式の pkl を置くフォルダ (git 管理外)
   data_dir: "data/smpl" # fit_smpl.py の出力先 ({train,test}/<ID>_smpl.npz)
+  # 身長・体重・ウエストから β を推定する設定 (scripts/fit_betas.py, utils/body_shape.py)
+  #   SMPL のレストポーズのメッシュで身長 (頭頂〜かかと)・体重 (体積 × 密度)・ウエスト (水平断面の凸包の周長) を測り、
+  #   Σ((測った値 − 実測値) / sigma)^2 + prior_weight ||β||^2 が最小になる β を求める
+  body_shape:
+    waist_level: navel # ウエストを測った高さ。navel: へその高さ (特定健診の腹囲) / min: 胴の最も細い高さ
+    density: 985.0 # 体重 = 体積 × 密度 [kg/m^3]
+    sigma: { height_cm: 0.5, weight_kg: 0.5, waist_cm: 1.0 } # 実測値との許容誤差 (小さいほど強く合わせる)
+    prior_weight: 1.0 # β を 0 (平均体型) に寄せる重み。測定は 3 つなので残りの成分はこれで決まる
   # 被験者ごとの性別と体型パラメータ β (10 次元。足りない分は 0 埋め)
   #   キーは収録 ID の先頭 D?S? (例 D1S1)。β はフィッティングでは固定値として使い、
   #   学習ではモデルへの入力 (body_params) にもなる。
+  #   height_cm (裸足の身長), weight_kg, waist_cm を入れて scripts/fit_betas.py を実行すると betas が書き換わる
+  #   (null の項目は使わない)。β を変えたら scripts/fit_smpl.py --overwrite と再学習が必要
   subjects:
     D1S1:
       gender: male # ※ 仮の値。被験者に合わせて male / female / neutral を設定する
-      betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値 (平均体型)。収集した β に置き換える
+      height_cm: 170
+      weight_kg: 54
+      waist_cm: 69
+      betas: [
+          1.3664,
+          1.6288,
+          -0.4765,
+          0.4561,
+          -0.2042,
+          -0.0305,
+          -0.5234,
+          -0.2013,
+          -0.1335,
+          0.0447,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
     D2S1: # 2026-11-16 の収集 (D1S1 と同じ被験者のため同じ値)
       gender: male # ※ 仮の値
-      betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
+      height_cm: 170
+      weight_kg: 54
+      waist_cm: 69
+      betas: [
+          1.3664,
+          1.6288,
+          -0.4765,
+          0.4561,
+          -0.2042,
+          -0.0305,
+          -0.5234,
+          -0.2013,
+          -0.1335,
+          0.0447,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
     D3S2: #
       gender: male # ※ 仮の値
+      height_cm: null
+      weight_kg: null
+      waist_cm: null
       betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
     D4S3: #
       gender: male # ※ 仮の値
-      betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
+      height_cm: 170
+      weight_kg: 60
+      waist_cm: 70
+      betas: [
+          1.2506,
+          1.2674,
+          -0.7401,
+          1.0879,
+          -0.2028,
+          0.7904,
+          -1.6995,
+          -0.3851,
+          -0.4353,
+          -0.2041,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
     D5S4: #
       gender: male # ※ 仮の値
-      betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
+      height_cm: 169
+      weight_kg: 50
+      waist_cm: 69
+      betas: [
+          1.5578,
+          1.7719,
+          -0.3139,
+          -0.0413,
+          -0.1525,
+          -0.5930,
+          0.3660,
+          -0.0399,
+          0.0863,
+          0.2163,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
     D6S5: #
       gender: male # ※ 仮の値
-      betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
+      height_cm: 181
+      weight_kg: 69
+      waist_cm: 70
+      betas: [
+          -0.1193,
+          1.8947,
+          -0.7771,
+          1.6076,
+          -0.2393,
+          1.4330,
+          -2.6333,
+          -0.4788,
+          -0.7145,
+          -0.4179,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
     D7S6: #
       gender: male # ※ 仮の値
-      betas: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] # ※ 仮の値
+      height_cm: 168
+      weight_kg: 70
+      waist_cm: 88
+      betas: [
+          1.3601,
+          -0.2001,
+          -0.2828,
+          0.1685,
+          0.0179,
+          0.1212,
+          -0.2743,
+          -0.1026,
+          -0.0194,
+          -0.0695,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
+    D8S1: #
+      gender: male # ※ 仮の値
+      height_cm: 170
+      weight_kg: 54
+      waist_cm: 69
+      betas: [
+          1.3601,
+          -0.2001,
+          -0.2828,
+          0.1685,
+          0.0179,
+          0.1212,
+          -0.2743,
+          -0.1026,
+          -0.0194,
+          -0.0695,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
+    D9S7: #
+      gender: male # ※ 仮の値
+      height_cm: 178
+      weight_kg: 95
+      waist_cm: 100
+      betas: [
+          1.3601,
+          -0.2001,
+          -0.2828,
+          0.1685,
+          0.0179,
+          0.1212,
+          -0.2743,
+          -0.1026,
+          -0.0194,
+          -0.0695,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
+    D10S8: #
+      gender: male # ※ 仮の値
+      height_cm: 165
+      weight_kg: 67
+      waist_cm: 85
+      betas: [
+          1.3601,
+          -0.2001,
+          -0.2828,
+          0.1685,
+          0.0179,
+          0.1212,
+          -0.2743,
+          -0.1026,
+          -0.0194,
+          -0.0695,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
+    D11S9: #
+      gender: male # ※ 仮の値
+      height_cm: 163
+      weight_kg: 54
+      waist_cm: 72
+      betas: [
+          1.3601,
+          -0.2001,
+          -0.2828,
+          0.1685,
+          0.0179,
+          0.1212,
+          -0.2743,
+          -0.1026,
+          -0.0194,
+          -0.0695,
+        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
 
 # SMPL フィッティング (scripts/fit_smpl.py)
 fit_smpl:

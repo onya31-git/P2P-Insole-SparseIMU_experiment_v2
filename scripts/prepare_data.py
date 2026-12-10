@@ -87,27 +87,75 @@ COLLECTIONS = {
             ],
     },
     '20261126DC6': {
-    # デバイスID (センサーフォルダ名) -> 装着部位
-    'devices': {'DCDC': 'AL', 'AED0': 'AR', 'CCC4': 'BC', 'AB04': 'FL', 'AB00': 'FR'},
-    # (録画フォルダ名, スケルトンCSV名 or None, データID, 保存先 split)
-    'recordings': [
-        ('070023', None,        'D6S5A0', 'calib'),   # キャリブレーション (mocap なし)
-        ('072315', 'skeleton1', 'D6S5A1', 'train'),
-        ('073230', 'skeleton2', 'D6S5A2', 'train'),
-        ('074055', 'skeleton3', 'D6S5A3', 'train'),
-        ('074922', 'skeleton4', 'D6S5T1', 'test'),
-        ],
+        # デバイスID (センサーフォルダ名) -> 装着部位
+        'devices': {'DCDC': 'AL', 'AED0': 'AR', 'CCC4': 'BC', 'AB04': 'FL', 'AB00': 'FR'},
+        # (録画フォルダ名, スケルトンCSV名 or None, データID, 保存先 split)
+        'recordings': [
+            ('070023', None,        'D6S5A0', 'calib'),   # キャリブレーション (mocap なし)
+            ('072315', 'skeleton1', 'D6S5A1', 'train'),
+            ('073230', 'skeleton2', 'D6S5A2', 'train'),
+            ('074055', 'skeleton3', 'D6S5A3', 'train'),
+            ('074922', 'skeleton4', 'D6S5T1', 'test'),
+            ],
     },
     '20261127DC7': {
+        # デバイスID (センサーフォルダ名) -> 装着部位
+        'devices': {'DCDC': 'AL', 'AED0': 'AR', 'CCC4': 'BC', 'AB04': 'FL', 'AB00': 'FR'},
+        # (録画フォルダ名, スケルトンCSV名 or None, データID, 保存先 split)
+        'recordings': [
+            ('040345', None,        'D7S6A0', 'calib'),   # キャリブレーション (mocap なし)
+            ('041620', 'skeleton1', 'D7S6A1', 'train'),
+            ('042518', 'skeleton2', 'D7S6A2', 'train'),
+            ('043350', 'skeleton3', 'D7S6A3', 'train'),
+            ('044616', 'skeleton4', 'D7S6T1', 'test'),
+            ],
+    },
+    '20261130DC8': {
             # デバイスID (センサーフォルダ名) -> 装着部位
             'devices': {'DCDC': 'AL', 'AED0': 'AR', 'CCC4': 'BC', 'AB04': 'FL', 'AB00': 'FR'},
             # (録画フォルダ名, スケルトンCSV名 or None, データID, 保存先 split)
             'recordings': [
-                ('040345', None,        'D7S6A0', 'calib'),   # キャリブレーション (mocap なし)
-                ('041620', 'skeleton1', 'D7S6A1', 'train'),
-                ('042518', 'skeleton2', 'D7S6A2', 'train'),
-                ('043350', 'skeleton3', 'D7S6A3', 'train'),
-                ('044616', 'skeleton4', 'D7S6T1', 'test'),
+                ('095616', None,        'D8S1A0', 'calib'),   # キャリブレーション (mocap なし)
+                ('101228', 'skeleton1', 'D8S1A1', 'train'),
+                ('102803', 'skeleton2', 'D8S1A2', 'train'),
+                ('103830', 'skeleton3', 'D8S1A3', 'train'),
+                ('104650', 'skeleton4', 'D8S1T1', 'test'),
+            ],
+        },
+    '20261201DC9': {
+            # デバイスID (センサーフォルダ名) -> 装着部位
+            'devices': {'DCDC': 'AL', 'AED0': 'AR', 'CCC4': 'BC', 'AB04': 'FL', 'AB00': 'FR'},
+            # (録画フォルダ名, スケルトンCSV名 or None, データID, 保存先 split)
+            'recordings': [
+                ('095033', None,        'D9S7A0', 'calib'),   # キャリブレーション (mocap なし)
+                ('102009', 'skeleton1', 'D9S7A1', 'train'),
+                ('102837', 'skeleton2', 'D9S7A2', 'train'),
+                ('103646', 'skeleton3', 'D9S7A3', 'train'),
+                ('104728', 'skeleton4', 'D9S7T1', 'test'),
+            ],
+        },
+    '20261202DC10': {
+            # デバイスID (センサーフォルダ名) -> 装着部位
+            'devices': {'DCDC': 'AL', 'AED0': 'AR', 'CCC4': 'BC', 'AB04': 'FL', 'AB00': 'FR'},
+            # (録画フォルダ名, スケルトンCSV名 or None, データID, 保存先 split)
+            'recordings': [
+                ('040149', None,        'D10S8A0', 'calib'),   # キャリブレーション (mocap なし)
+                ('041710', 'skeleton1', 'D10S8A1', 'train'),
+                ('043318', 'skeleton2', 'D10S8A2', 'train'),
+                ('044434', 'skeleton3', 'D10S8A3', 'train'),
+                ('045600', 'skeleton4', 'D10S8T1', 'test'),
+            ],
+        },
+    '20261203DC11': {
+            # デバイスID (センサーフォルダ名) -> 装着部位
+            'devices': {'DCDC': 'AL', 'AED0': 'AR', 'CCC4': 'BC', 'AB04': 'FL', 'AB00': 'FR'},
+            # (録画フォルダ名, スケルトンCSV名 or None, データID, 保存先 split)
+            'recordings': [
+                ('040342', None,        'D11S9A0', 'calib'),   # キャリブレーション (mocap なし)
+                ('042035', 'skeleton1', 'D11S9A1', 'train'),
+                ('043044', 'skeleton2', 'D11S9A2', 'train'),
+                ('043914', 'skeleton3', 'D11S9A3', 'train'),
+                ('044739', 'skeleton4', 'D11S9T1', 'test'),
             ],
         },
 }

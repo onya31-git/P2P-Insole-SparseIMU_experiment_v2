@@ -347,7 +347,7 @@ def main():
 
         log(f'\n===== {subj} (gender={gender}, betas={np.round(betas.cpu().numpy(), 3).tolist()}) =====', report)
         if not torch.any(betas != 0):
-            log('  警告: β がすべて 0 (平均体型) です。config.yaml の smpl.subjects に収集した β を設定してください', report)
+            log('  警告: β がすべて 0 (平均体型) です。config.yaml の smpl.subjects に身長・体重・ウエストを入れて scripts/fit_betas.py を実行してください', report)
 
         smpl = SMPL.from_config(config, gender).to(device)
         J_rest = smpl.rest_joints(betas)[0]

@@ -117,3 +117,4 @@ outputs/
 
 *.note.txt
 *.memo.md
+*.data/raw/dataProperty.md
