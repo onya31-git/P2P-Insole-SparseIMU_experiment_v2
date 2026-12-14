@@ -61,7 +61,7 @@ def random_rotation(up, cfg, rng):
 
 def augment_imu(imu, acc_mean, cfg, rng):
     """
-    imu: [T, 5, 6] (正規化前, Gyro 0:3, Acc 3:6) をその場で回す。
+    imu: [T, 5, F] (正規化前, Gyro 0:3, Acc 3:6, 以降も 3 チャネルずつセンサー座標系のベクトル) をその場で回す。
     acc_mean: [5, 3] 統計量の平均の加速度 (縦の軸に使う)。
     """
     for i, p in enumerate(PARTS):
@@ -71,6 +71,6 @@ def augment_imu(imu, acc_mean, cfg, rng):
         n = np.linalg.norm(up)
         up = up / n if n > 1e-6 else np.array([0.0, 0.0, 1.0])
         R = random_rotation(up, cfg, rng)
-        imu[:, i, 0:3] = imu[:, i, 0:3] @ R.T
-        imu[:, i, 3:6] = imu[:, i, 3:6] @ R.T
+        for c in range(0, imu.shape[-1], 3):
+            imu[:, i, c:c + 3] = imu[:, i, c:c + 3] @ R.T
     return imu

@@ -63,6 +63,9 @@ from torch.utils.data import Dataset, DataLoader
 from dataset import calibration as calib
 from dataset import pressure_clean as pclean
 from dataset import imu_augment as imuaug
+from dataset import imu_features as imufeat
+from dataset import pressure_features as pfeat
+from dataset import sync_refine
 from utils.rotation import axis_angle_to_matrix, matrix_to_rot6d
 from utils.smpl import NUM_BETAS
 
@@ -332,7 +335,7 @@ class InsoleIMUDataset(Dataset):
                  exclude_calibration=True, sync_cfg=None, target='skeleton', smpl_cfg=None,
                  calib_cfg=None, ids=None, contact_source='pressure', canonical_heading=True,
                  floor_normalize=True, pressure_clean_cfg=None, exclude_segments=None,
-                 imu_augment_cfg=None):
+                 imu_augment_cfg=None, imu_features_cfg=None, pressure_features_cfg=None):
         """
         Parameters
         ----------
@@ -383,6 +386,13 @@ class InsoleIMUDataset(Dataset):
             config.yaml の imu_augment セクション (dataset/imu_augment.py の DEFAULTS を参照)。
             mode='train' のときだけ IMU の取り付け向きをランダムに回す。None なら無効。
             有効なときはバッチに回す前の IMU ('imu_clean', 正規化済み) も入れる (循環損失の正解に使う)。
+        imu_features_cfg : dict or None
+            config.yaml の imu_features セクション (dataset/imu_features.py の DEFAULTS を参照)。
+            右の IMU の鏡像変換と、重力の向き・線形加速度のチャネルの追加。None なら無効。
+            テスト時は学習時 (stats) と同じ設定である必要がある。
+        pressure_features_cfg : dict or None
+            config.yaml の pressure_features セクション (dataset/pressure_features.py)。有効なときは
+            圧力の物理特徴量 ('press_feat' [T, 28], 正規化済み) をバッチに入れる。None なら無効。
         """
         if target not in ('skeleton', 'smpl'):
             raise ValueError(f"target は 'skeleton' か 'smpl' です: {target}")
@@ -402,6 +412,10 @@ class InsoleIMUDataset(Dataset):
         self.sync_max_lag = float(sync_cfg.get('max_lag_sec', 5.0))
         self.sync_min_corr = float(sync_cfg.get('min_corr', 0.3))
         self.sync_manual = {k.upper(): float(v) for k, v in (sync_cfg.get('offsets') or {}).items()}
+        self.sync_refine = sync_refine.merge_config(sync_cfg.get('refine'))
+        if self.sync_refine['enabled'] and target != 'smpl':
+            print("[Dataset] 警告: sync.refine は target: smpl のときだけ使えます (SMPL の正解を使うため)。無効にします")
+            self.sync_refine['enabled'] = False
         # 同じ時計を共有するセンサーのまとまり (先頭のまとまりのオフセットが基準)
         groups = sync_cfg.get('groups') or DEFAULT_SYNC_GROUPS
         self.sync_groups = [[str(p).upper() for p in g] for g in groups]
@@ -423,6 +437,12 @@ class InsoleIMUDataset(Dataset):
                         and float(self.pclean['augment']['prob']) > 0)
         self.imu_aug = imuaug.merge_config(imu_augment_cfg)
         self.imu_augment = mode == 'train' and self.imu_aug['enabled']
+        self.imu_feat = imufeat.merge_config(imu_features_cfg)
+        if imufeat.enabled(self.imu_feat):
+            print(f"[Dataset] IMU の特徴量: {imufeat.config_flags(self.imu_feat)}")
+        self.press_feat = pfeat.merge_config(pressure_features_cfg)
+        if self.press_feat['enabled']:
+            print(f"[Dataset] 圧力の特徴量: {pfeat.config_flags(self.press_feat)}")
         if self.imu_augment:
             c = self.imu_aug
             print(f"[Dataset] IMU の取り付け向きの拡張: 確率 {c['prob']}, 縦の軸まわり ±{c['twist_deg']}°, "
@@ -464,6 +484,18 @@ class InsoleIMUDataset(Dataset):
                 raise ValueError(
                     f"圧力の補間 (config の pressure_clean) が学習時と異なります (学習時: {trained} / 現在: {current})。"
                     f"設定を学習時と同じにするか、再学習してください")
+            trained = first.get('imu_features', 'disabled')
+            current = imufeat.config_flags(self.imu_feat)
+            if trained != current:
+                raise ValueError(
+                    f"IMU の特徴量 (config の imu_features) が学習時と異なります (学習時: {trained} / 現在: {current})。"
+                    f"設定を学習時と同じにするか、再学習してください")
+            trained = first.get('pressure_features', 'disabled')
+            current = pfeat.config_flags(self.press_feat)
+            if trained != current:
+                raise ValueError(
+                    f"圧力の特徴量 (config の pressure_features) が学習時と異なります (学習時: {trained} / "
+                    f"現在: {current})。設定を学習時と同じにするか、再学習してください")
             for name, label in (('canonical_heading', '向きの正規化'), ('floor_normalize', '床の高さの補正')):
                 trained, current = bool(first.get(name, False)), getattr(self, name)
                 if trained != current:
@@ -659,7 +691,10 @@ class InsoleIMUDataset(Dataset):
                 sensor_files)
 
         # 各IDを読み込み (統計量計算のため一旦すべて保持)
+        #   1 段目: センサーを読み、mocap との同期を求める (同期の補正で同じ被験者の他の収録の結果を使うため)
+        #   2 段目: 同期の結果でセンサーを mocap の時刻にそろえる
         sessions = []
+        pending = []
         for data_id in sorted(skel_files):
             if self.exclude_calibration and re.search(r'A0$', data_id):
                 continue
@@ -706,6 +741,22 @@ class InsoleIMUDataset(Dataset):
             offset, info = self._resolve_sync_offset(
                 data_id, skel_t, pos, sens_t,
                 {part: r[1][:, 0:3] for part, r in raw.items()})  # IMU_COLS の先頭3列 = Gyro
+            # 同期の細かい補正 (sync.refine。ジャイロと SMPL の部位の角速度を 3 軸で照合する)
+            if self.sync_refine['enabled']:
+                offset = self._refine_sync(data_id, skel_t, smpl, sens_t, raw, offset, info)
+            pending.append(dict(data_id=data_id, key=key, betas=betas, skel_t=skel_t, pos=pos, rot=rot,
+                                smpl=smpl, raw=raw, press_mask=press_mask, sens_t=sens_t,
+                                offset=offset, info=info))
+
+        # 同期を検証できなかった収録の時計の補正を、同じ被験者の検証できた収録と比べる
+        if self.sync_refine['enabled']:
+            self._sync_subject_fallback(pending)
+
+        for item in pending:
+            data_id, key, betas = item['data_id'], item['key'], item['betas']
+            skel_t, pos, rot, smpl = item['skel_t'], item['pos'], item['rot'], item['smpl']
+            raw, press_mask, sens_t = item['raw'], item['press_mask'], item['sens_t']
+            offset, info = item['offset'], item['info']
             # センサーのまとまり間の時計のずれを補正 (以降は全センサー共通の offset で対応する)
             sens_t = {part: t - info['clock_shift_sec'].get(part, 0.0) for part, t in sens_t.items()}
 
@@ -809,6 +860,20 @@ class InsoleIMUDataset(Dataset):
             self._calib_stats = {s['key']: {'calib_flags': 'disabled'} for s in sessions}
 
         # ------------------------------------------------------------------
+        # IMU の特徴量 (右の鏡像変換 → 重力の向き・線形加速度)。キャリブレーション後のセンサー座標系で求める
+        # ------------------------------------------------------------------
+        if imufeat.enabled(self.imu_feat):
+            for s in sessions:
+                imu = s['imu'].astype(np.float64, copy=True)
+                if self.imu_feat['mirror_right']:
+                    imufeat.mirror_right(imu, self.imu_feat)
+                s['imu'] = imufeat.add_features(imu, self.imu_feat, SKEL_FPS)
+        # 圧力の物理特徴量 (T ポーズの体重基準化の後の値から求める)
+        for s in sessions:
+            s['pf'] = (pfeat.compute(s['lp'], s['rp'], self.press_feat, SKEL_FPS)
+                       if self.press_feat['enabled'] else None)
+
+        # ------------------------------------------------------------------
         # 被験者キーごとに統計量を計算 (stats が与えられていない場合)
         # ------------------------------------------------------------------
         if not self._stats_given:
@@ -819,6 +884,8 @@ class InsoleIMUDataset(Dataset):
                 self.id_stats[key]['canonical_heading'] = self.canonical_heading
                 self.id_stats[key]['floor_normalize'] = self.floor_normalize
                 self.id_stats[key]['pressure_clean'] = pclean.config_flags(self.pclean)
+                self.id_stats[key]['imu_features'] = imufeat.config_flags(self.imu_feat)
+                self.id_stats[key]['pressure_features'] = pfeat.config_flags(self.press_feat)
                 self.id_stats[key]['press_stuck'] = self.press_stuck.get(key)
                 print(f"[Dataset] 統計量を計算しました: {key} "
                       f"({[s['data_id'] for s in group]})")
@@ -832,6 +899,8 @@ class InsoleIMUDataset(Dataset):
                     self.id_stats[key]['canonical_heading'] = self.canonical_heading
                     self.id_stats[key]['floor_normalize'] = self.floor_normalize
                     self.id_stats[key]['pressure_clean'] = pclean.config_flags(self.pclean)
+                    self.id_stats[key]['imu_features'] = imufeat.config_flags(self.imu_feat)
+                    self.id_stats[key]['pressure_features'] = pfeat.config_flags(self.press_feat)
                     self.id_stats[key]['press_stuck'] = self.press_stuck.get(key)
 
         # ------------------------------------------------------------------
@@ -850,12 +919,14 @@ class InsoleIMUDataset(Dataset):
                     'data_id':        s['key'],                        # 正規化に使うキー
                     'left_pressure':  s['lp'][i:e, :, np.newaxis],     # [T, 112, 1]
                     'right_pressure': s['rp'][i:e, :, np.newaxis],     # [T, 112, 1]
-                    'imu_data':       s['imu'][i:e],                   # [T, 5, 6]
+                    'imu_data':       s['imu'][i:e],                   # [T, 5, F] (F = imu_features.num_features)
                     'gt_joint_pos':   s['pos'][i:e],                   # [T, J, 3]
                     'gt_joint_rot':   s['rot'][i:e],                   # [T, J, 6]
                     'gt_contact':     s['contact'][i:e],               # [T, 2] 左, 右
                     'body_params':    s['betas'],                      # [10] 体型 β
                 }
+                if s['pf'] is not None:
+                    chunk['press_feat'] = s['pf'][i:e]                 # [T, 28] 圧力の物理特徴量
                 if s['lm'] is not None:
                     chunk['left_mask'] = s['lm'][i:e]                  # [T, 112] 補間した mask
                     chunk['right_mask'] = s['rm'][i:e]
@@ -973,6 +1044,78 @@ class InsoleIMUDataset(Dataset):
                 print(f"  警告: ID={data_id} の推定値が探索範囲の端 ({g['offset_sec']:+.2f}s) です。"
                       f"sync.max_lag_sec を広げてください。")
         return offset, info
+
+    def _refine_sync(self, data_id, skel_t, smpl, sens_t, raw, offset, info):
+        """
+        同期の細かい補正 (dataset/sync_refine.py)。まとまりごとのオフセットを補正し、
+        info (offset_sec, clock_shift_sec, groups[*]['refine']) を書き換えて、基準のオフセットを返す。
+        """
+        if info.get('source') != 'auto' or smpl is None:
+            info['refine'] = 'skipped'
+            return offset
+        cfg = self.sync_refine
+        G = sync_refine.global_rotations(smpl['pose6d'], list(sync_refine.SEGMENT_JOINT.values()))
+        seg_w = {p: sync_refine.segment_angvel(G[j], SKEL_FPS) for p, j in sync_refine.SEGMENT_JOINT.items()}
+        usable = np.ones(len(skel_t), dtype=bool)
+        for a, b in self.exclude_segments.get(data_id, []):
+            usable &= ~((skel_t >= a) & (skel_t < b))
+        msgs = []
+        for g in info['groups']:
+            g['offset_coarse_sec'] = g['offset_sec']
+            res = sync_refine.refine_group(
+                skel_t, {p: seg_w[p] for p in g['parts'] if p in seg_w}, sens_t,
+                {p: raw[p][1][:, 0:3] for p in g['parts']}, g['offset_sec'], usable, cfg, SKEL_FPS)
+            g['refine'] = res
+            if res['status'] == 'refined':
+                g['offset_sec'] = g['offset_sec'] + res['lag_sec']
+                msgs.append(f"{'/'.join(g['parts'])} {res['lag_sec'] * 1000:+.0f}ms "
+                            f"(R2 {res['r2_before']:.2f}→{res['r2']:.2f}, 窓 {res['n_windows']})")
+            else:
+                msgs.append(f"{'/'.join(g['parts'])} {res['status']} (窓 {res['n_windows']})")
+        self._set_group_offsets(info)
+        print("  同期の補正: " + ", ".join(msgs))
+        return info['offset_sec']
+
+    @staticmethod
+    def _set_group_offsets(info):
+        """info['groups'] のオフセットから offset_sec (基準のまとまり) と clock_shift_sec を作り直す。"""
+        offset = info['groups'][0]['offset_sec']
+        info['offset_sec'] = offset
+        info['clock_shift_sec'] = {p: g['offset_sec'] - offset for g in info['groups'] for p in g['parts']}
+
+    def _sync_subject_fallback(self, pending):
+        """
+        同期を検証できなかった収録 (部位の動きが小さい) の時計の補正 (まとまり間の差) が、同じ被験者の
+        検証できた収録の中央値から subject_fallback_sec 以上離れていたら、中央値に置き換える。
+        同じ収集回・被験者ではデバイスの時計の差はほぼ一定 (検証できた収録で ±0.05 s 程度) のため。
+        """
+        tol = self.sync_refine['subject_fallback_sec']
+        if tol <= 0:
+            return
+        ok = lambda g: isinstance(g.get('refine'), dict) and g['refine'].get('status') == 'refined'
+        for key in sorted({it['key'] for it in pending}):
+            items = [it for it in pending if it['key'] == key and isinstance(it['info'].get('groups'), list)
+                     and it['info'].get('refine') != 'skipped']
+            for gi in range(1, len(self.sync_groups)):
+                part = self.sync_groups[gi][0]
+                verified = [it['info']['clock_shift_sec'][part] for it in items
+                            if ok(it['info']['groups'][0]) and ok(it['info']['groups'][gi])]
+                if not verified:
+                    continue
+                med = float(np.median(verified))
+                for it in items:
+                    info = it['info']
+                    g0, g = info['groups'][0], info['groups'][gi]
+                    cs = info['clock_shift_sec'][part]
+                    if (ok(g0) and ok(g)) or abs(cs - med) < tol:
+                        continue
+                    print(f"[Dataset] 同期の補正: ID={it['data_id']} の {'/'.join(g['parts'])} は検証できず、"
+                          f"時計の補正 {cs:+.2f}s が同じ被験者の検証できた収録の中央値 {med:+.2f}s "
+                          f"({len(verified)} 収録) と離れているため中央値を使います")
+                    g['offset_sec'] = g0['offset_sec'] + med
+                    g['refine'] = dict(g.get('refine') or {}, status='subject_median', clock_shift_before=cs)
+                    self._set_group_offsets(info)
+                    it['offset'] = info['offset_sec']
 
     # ------------------------------------------------------------------
     # キャリブレーション (処理の中身は dataset/calibration.py)
@@ -1264,6 +1407,10 @@ class InsoleIMUDataset(Dataset):
         lp = np.concatenate([s['lp'][s['valid']] for s in group], axis=0)
         rp = np.concatenate([s['rp'][s['valid']] for s in group], axis=0)
         imu = np.concatenate([s['imu'][s['valid']] for s in group], axis=0)
+        extra = {}
+        if group[0].get('pf') is not None:
+            pf = np.concatenate([s['pf'][s['valid']] for s in group], axis=0)
+            extra = {'pf_mean': np.mean(pf, axis=0), 'pf_std': np.std(pf, axis=0) + 1e-6}
 
         # 位置は外れ値に強いロバスト統計量 (中央値 / 5-95 パーセンタイル幅)
         pos_std = (np.percentile(pos, 95, axis=0) - np.percentile(pos, 5, axis=0)) / 2.0
@@ -1277,6 +1424,7 @@ class InsoleIMUDataset(Dataset):
             'rp_std':   float(np.std(rp) + 1e-6),
             'imu_mean': np.mean(imu, axis=0),
             'imu_std':  np.std(imu, axis=0) + 1e-6,
+            **extra,
         }
 
     # ------------------------------------------------------------------
@@ -1295,6 +1443,8 @@ class InsoleIMUDataset(Dataset):
             'right_pressure': (st['rp_mean'], st['rp_std']),
             'imu_data':       (st['imu_mean'], st['imu_std']),
         }
+        if 'pf_mean' in st:
+            norm['press_feat'] = (st['pf_mean'], st['pf_std'])
         out = {}
         if self.imu_augment:
             # 取り付け向きの拡張 (正規化前に回す)。循環損失の正解には回す前の値を使う
@@ -1335,13 +1485,14 @@ def get_dataloader(data_path, batch_size=32, seq_len=64, mode='train',
                    num_workers=0, stats=None, sync_cfg=None, target='skeleton', smpl_cfg=None,
                    calib_cfg=None, ids=None, contact_source='pressure', canonical_heading=True,
                    floor_normalize=True, pressure_clean_cfg=None, exclude_segments=None,
-                   imu_augment_cfg=None):
+                   imu_augment_cfg=None, imu_features_cfg=None, pressure_features_cfg=None):
     dataset = InsoleIMUDataset(data_path, seq_len=seq_len, mode=mode, stats=stats,
                                sync_cfg=sync_cfg, target=target, smpl_cfg=smpl_cfg,
                                calib_cfg=calib_cfg, ids=ids, contact_source=contact_source,
                                canonical_heading=canonical_heading, floor_normalize=floor_normalize,
                                pressure_clean_cfg=pressure_clean_cfg, exclude_segments=exclude_segments,
-                               imu_augment_cfg=imu_augment_cfg)
+                               imu_augment_cfg=imu_augment_cfg, imu_features_cfg=imu_features_cfg,
+                               pressure_features_cfg=pressure_features_cfg)
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -1365,7 +1516,9 @@ if __name__ == '__main__':
                             floor_normalize=cfg['dataset'].get('floor_normalize', True),
                             pressure_clean_cfg=cfg.get('pressure_clean'),
                             exclude_segments=cfg['dataset'].get('exclude_segments'),
-                            imu_augment_cfg=cfg.get('imu_augment'))
+                            imu_augment_cfg=cfg.get('imu_augment'),
+                            imu_features_cfg=cfg.get('imu_features'),
+                            pressure_features_cfg=cfg.get('pressure_features'))
     print(f"Dataset size: {len(loader.dataset)} sequences")
     print(f"Stats keys  : {list(loader.dataset.id_stats.keys())}")
     print(f"Sync        : { {k: round(v['offset_sec'], 2) for k, v in loader.dataset.sync_info.items()} }")

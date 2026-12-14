@@ -257,7 +257,9 @@ def main():
         canonical_heading=ds_cfg.get('canonical_heading', True),
         floor_normalize=ds_cfg.get('floor_normalize', True),
         pressure_clean_cfg=config.get('pressure_clean'),
-        exclude_segments=(config.get('dataset') or {}).get('exclude_segments'))
+        exclude_segments=(config.get('dataset') or {}).get('exclude_segments'),
+        imu_features_cfg=config.get('imu_features'),
+        pressure_features_cfg=config.get('pressure_features'))
     streams = load_streams(dataset)
     bank = SMPLBank(config, device)
 

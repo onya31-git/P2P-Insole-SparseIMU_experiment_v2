@@ -15,6 +15,8 @@
 import torch.nn as nn
 
 from dataset import pressure_clean as pclean
+from dataset import imu_features as imufeat
+from dataset import pressure_features as pfeat
 
 from models.pressure_encoder import PressureEncoder
 from models.imu_encoder import IMUEncoder
@@ -34,8 +36,14 @@ class KinematicFusionSystem(nn.Module):
         # 圧力の入力のチャネル数は pressure_clean の設定で決まる (1: 圧力 / 2: 圧力 + 補間した mask)
         pe_cfg = dict(mdl.get('pressure_encoder', {}))
         pe_cfg['in_channels'] = pclean.input_channels(pclean.merge_config((config or {}).get('pressure_clean')))
+        # 圧力の物理特徴量 (pressure_features) の片足あたりのチャネル数 (無効なら 0)
+        self.press_feat_dim = pfeat.num_per_foot(pfeat.merge_config((config or {}).get('pressure_features')))
+        pe_cfg['extra_dim'] = self.press_feat_dim
         self.pressure_encoder = PressureEncoder(**pe_cfg)
-        self.imu_encoder = IMUEncoder(**mdl.get('imu_encoder', {}))
+        # IMU の入力のチャネル数は imu_features の設定で決まる (6: Gyro + Acc / 9, 12: 重力の向き・線形加速度)
+        ie_cfg = dict(mdl.get('imu_encoder', {}))
+        ie_cfg['in_features'] = imufeat.num_features(imufeat.merge_config((config or {}).get('imu_features')))
+        self.imu_encoder = IMUEncoder(**ie_cfg)
         self.foot_fusion = FootFusion(**mdl.get('foot_fusion', {}))
         self.lower_body_net = LowerBodyNet(**mdl.get('lower_body_net', {}))
         self.upper_body_net = UpperBodyNet(**mdl.get('upper_body_net', {}))
@@ -47,9 +55,15 @@ class KinematicFusionSystem(nn.Module):
         else:
             self.pose_decoder = PoseDecoder(**mdl.get('pose_decoder', {}))
 
-    def forward(self, left_pressure, right_pressure, imu_data, body_params):
+    def forward(self, left_pressure, right_pressure, imu_data, body_params, press_feat=None):
         # 1. Encoders
-        lp_feat, rp_feat = self.pressure_encoder(left_pressure, right_pressure)
+        #   press_feat [B, T, 28]: 圧力の物理特徴量 (pressure_features が有効なときだけ必要)
+        extra = (None, None)
+        if self.press_feat_dim:
+            if press_feat is None:
+                raise ValueError("このモデルは圧力の特徴量 (pressure_features) を使うため press_feat が必要です")
+            extra = pfeat.split(press_feat)
+        lp_feat, rp_feat = self.pressure_encoder(left_pressure, right_pressure, *extra)
         lw_feat, rw_feat, la_feat, ra_feat, pelvis_feat = self.imu_encoder(imu_data)
 
         # 2. Foot Fusion

@@ -73,24 +73,30 @@ class PressureEncoder(nn.Module):
     """
     Main Pressure Encoder Module processing Left and Right Foot pressure data.
     """
-    def __init__(self, num_sensors=35, in_channels=1, spatial_dim=64, temporal_dim=128):
+    def __init__(self, num_sensors=35, in_channels=1, spatial_dim=64, temporal_dim=128, extra_dim=0):
         super(PressureEncoder, self).__init__()
         
         # Shared GraphEncoder for left and right
         self.graph_encoder = GraphEncoder(num_sensors, in_channels, spatial_dim)
         
         # Shared TemporalEncoder
+        # extra_dim: 片足ごとの圧力の物理特徴量 (dataset/pressure_features.py) を空間特徴に連結する
         spatial_out_dim = spatial_dim * 2
-        self.temporal_encoder = TemporalEncoder(spatial_out_dim, temporal_dim)
+        self.extra_dim = extra_dim
+        self.temporal_encoder = TemporalEncoder(spatial_out_dim + extra_dim, temporal_dim)
         
-    def forward(self, left_pressure, right_pressure):
+    def forward(self, left_pressure, right_pressure, left_extra=None, right_extra=None):
         """
         left_pressure: [B, T, Np, C]
         right_pressure: [B, T, Np, C]
+        left_extra, right_extra: [B, T, extra_dim] (extra_dim > 0 のとき)
         """
         # Encode spatial features
         left_spatial = self.graph_encoder(left_pressure)   # [B, T, spatial_out_dim]
         right_spatial = self.graph_encoder(right_pressure) # [B, T, spatial_out_dim]
+        if self.extra_dim:
+            left_spatial = torch.cat([left_spatial, left_extra], dim=-1)
+            right_spatial = torch.cat([right_spatial, right_extra], dim=-1)
         
         # Encode temporal features
         left_feat = self.temporal_encoder(left_spatial)    # [B, T, temporal_dim]

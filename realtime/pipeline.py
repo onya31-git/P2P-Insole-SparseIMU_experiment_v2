@@ -98,7 +98,8 @@ class Resampler:
 def resolve_clock_shift(cfg_value, paths, subject, log=print):
     """
     時計のずれ [s] {part: shift}。センサー時刻 = timestamp_ms / 1000 - shift。
-    'auto' なら学習時の同期結果 (sync/train.json の clock_shift_sec) の被験者ごとの平均を使う。
+    'auto' なら学習時の同期結果 (sync/train.json の clock_shift_sec) の被験者ごとの中央値を使う
+    (同期に失敗した収録が 1 つあっても引きずられないよう、平均ではなく中央値)。
     """
     if isinstance(cfg_value, dict):
         return {p: float(cfg_value.get(p, 0.0)) for p in PARTS}
@@ -115,7 +116,7 @@ def resolve_clock_shift(cfg_value, paths, subject, log=print):
     if not rows:
         rows = [v['clock_shift_sec'] for v in sync.values() if 'clock_shift_sec' in v]
     if rows:
-        shift = {p: float(np.mean([r.get(p, 0.0) for r in rows])) for p in PARTS}
+        shift = {p: float(np.median([r.get(p, 0.0) for r in rows])) for p in PARTS}
     return shift
 
 
@@ -178,6 +179,17 @@ class RealtimePipeline:
         if trained != pclean.config_flags(self.pc):
             raise ValueError(f"圧力の補間 (pressure_clean) の設定が学習時と異なります (学習時: {trained} / "
                              f"現在: {pclean.config_flags(self.pc)})")
+        # --- IMU の特徴量 (dataset/imu_features.py)。リアルタイム処理にはまだ実装していない ---
+        trained = st.get('imu_features', 'disabled')
+        if trained != 'disabled':
+            raise NotImplementedError(
+                f"このモデルは IMU の特徴量 (imu_features: {trained}) を使って学習されていますが、"
+                f"リアルタイム処理はまだ対応していません。imu_features を無効にして学習したモデルを使ってください")
+        trained = st.get('pressure_features', 'disabled')
+        if trained != 'disabled':
+            raise NotImplementedError(
+                f"このモデルは圧力の特徴量 (pressure_features: {trained}) を使って学習されていますが、"
+                f"リアルタイム処理はまだ対応していません。pressure_features を無効にして学習したモデルを使ってください")
         self.press_stuck = {f: [int(i) for i in v] for f, v in (st.get('press_stuck') or {}).items()}
         self.cleaners = {}       # 足ごとの StreamCleaner (机置きデータの値が決まってから作る)
         self.enabled = self.cc['enabled']

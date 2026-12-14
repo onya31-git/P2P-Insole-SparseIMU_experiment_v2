@@ -74,6 +74,8 @@ def test(config_path=DEFAULT_CONFIG, ids=None):
         floor_normalize=ds_cfg.get('floor_normalize', True),
         pressure_clean_cfg=config.get('pressure_clean'),
         exclude_segments=ds_cfg.get('exclude_segments'),
+        imu_features_cfg=config.get('imu_features'),
+        pressure_features_cfg=config.get('pressure_features'),
         ids=resolve_ids(config, 'test', ids),
     )
     check_overlap(paths, dataloader.dataset.data_ids)
@@ -98,7 +100,7 @@ def test(config_path=DEFAULT_CONFIG, ids=None):
             gt_pos = batch['gt_joint_pos'].to(device)
             gt_rot = batch['gt_joint_rot'].to(device)
 
-            pred_pos, pred_rot, pred_contact, _ = model(lp, rp, imu, bp)
+            pred_pos, pred_rot, pred_contact, _ = model(lp, rp, imu, bp, batch['press_feat'].to(device) if 'press_feat' in batch else None)
             all_pred_contact.append(torch.sigmoid(pred_contact).cpu().numpy())
             all_gt_contact.append(batch['gt_contact'].numpy())
 
@@ -153,7 +155,7 @@ def test_smpl(config, paths, model, dataloader, device):
             rp = batch['right_pressure'].to(device)
             imu = batch['imu_data'].to(device)
             bp = batch['body_params'].to(device)
-            pred_trans, pred_6d, pred_contact, _ = model(lp, rp, imu, bp)
+            pred_trans, pred_6d, pred_contact, _ = model(lp, rp, imu, bp, batch['press_feat'].to(device) if 'press_feat' in batch else None)
 
             B, T = pred_trans.shape[:2]
             genders, subjects = list(batch['gender']), list(batch['data_id'])

@@ -30,7 +30,7 @@ static_calib: file
 desk_sec: 10
 
 # インソールと IMU の時計のずれ [s] (センサー時刻 = timestamp_ms / 1000 - shift)
-#   auto : 学習時の同期結果 (<output_dir>/sync/train.json) の被験者ごとの平均 (D2: インソール -0.51 s)
+#   auto : 学習時の同期結果 (<output_dir>/sync/train.json) の被験者ごとの中央値 (D2: インソール -0.51 s)
 #   手動 : {FL: -0.5, FR: -0.5}
 #   ※ mocap との相互相関で推定した値。リアルタイムの受信でも同じだけずれているかは未確認
 clock_shift_sec: auto

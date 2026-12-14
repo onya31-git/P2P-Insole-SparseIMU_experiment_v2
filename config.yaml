@@ -267,6 +267,17 @@ sync:
   #   (D2 ではインソール FL / FR の時刻だけ腕・背中の IMU より約 0.5 秒ずれていた)
   #   [[AL, AR, BC, FL, FR]] にすると全センサーで 1 つのオフセット (従来の方式)
   groups: [[AL, AR, BC], [FL, FR]]
+  # 同期の細かい補正 (dataset/sync_refine.py。target: smpl のとき)。上の推定 (ジャイロのノルムと関節の速さの相関) は
+  #   歩行などの周期的な動作で山が鈍く、インソールで 100〜250 ms ずれる収録があった (outputs/exp_feat/sync_residual.txt)。
+  #   ジャイロの 3 軸と SMPL の部位 (前腕・足) の角速度を、取り付け回転を当てはめながら照合して補正する
+  refine:
+    enabled: true # 2026-12-14 から既定で有効 (35.3 → 32.8 mm, outputs/exp_feat/summary.txt)
+    max_lag_sec: 1.0 # 上の推定からの探索範囲 ±秒
+    window_sec: 30.0 # 取り付け回転を当てはめる窓
+    min_r2: 0.3 # この当てはまり (R^2) に届く窓 (部位が十分に動いている窓) だけを使う
+    min_windows: 2 # 使える窓がこれ未満のまとまりは「検証できない」
+    subject_fallback_sec: 0.1 # 検証できない収録の時計の補正が、同じ被験者の検証できた収録の中央値からこれ以上
+    #                           離れていたら中央値を使う (D5S4A1 のインソールは +2.2 s と推定されていた。0 で無効)
 
 # センサーのキャリブレーション (dataset/calibration.py)
 #   前提: 収集の直前に 1 回、全センサーを机に置いた静止記録 (sensor/calib/D?S?A0_*.csv) を取り、
@@ -337,6 +348,26 @@ imu_augment:
   tilt_deg: 10.0 # ランダムな軸まわりに 0〜この角度 [deg] の一様乱数
   parts: [AL, AR, FL, FR, BC] # 対象のセンサー
 
+# IMU の特徴量 (dataset/imu_features.py)。設定を変えたら再学習が必要 (テスト時に学習時の設定と照合する)
+#   リアルタイム処理 (run_realtime.py) はまだ対応していない (有効なモデルを読むとエラーになる)
+imu_features:
+  gravity: false # センサー座標系での重力の向き (ジャイロ + 加速度の相補フィルタ, 因果的) を入力に加える
+  linear_acc: false # 加速度から重力を引いた値を入力に加える
+  tau_sec: 1.0 # 相補フィルタの時定数 [s]
+  acc_gate: 0.3 # |acc| が重力の 1 ± この比の外のフレームは重力の補正に使わない
+  mirror_right: false # 右の手首・足の IMU を左の鏡像にそろえる (左右でエンコーダーを共有しているため)
+  # 右 → 左の変換 (極性ベクトル用。角速度は符号を反転して使う)。outputs/exp_feat/mirror.txt で推定
+  mirror_wrist: [[1, 0, 0], [0, -1, 0], [0, 0, 1]]
+  mirror_foot: [[-1, 0, 0], [0, 1, 0], [0, 0, 1]]
+
+# 圧力の物理特徴量 (dataset/pressure_features.py)。荷重の合計 (体重比)・足圧中心・接地面積・8 区間の荷重・
+#   荷重の変化率 (片足 13) と左右の合計・左の割合 (両足 2) を、圧力のエンコーダーの空間特徴に連結する。
+#   設定を変えたら再学習が必要。リアルタイム処理はまだ対応していない
+pressure_features:
+  enabled: false
+  cop_eps: 0.02 # 足圧中心の分母に足す値 (体重比)。荷重が小さいときは足圧中心を中央 (0) に寄せる
+  area_thresh: 0.25 # 荷重があるとみなすセルの値 (T ポーズのセルの平均に対する比)
+
 training:
   batch_size: 32
   learning_rate: 0.0001
@@ -352,7 +383,7 @@ model:
     num_sensors: 112 # 圧力センサー 8x14
     # in_channels は pressure_clean の設定で自動的に決まる (mask_channel 有効で 2)
   imu_encoder:
-    in_features: 6 # Gyro 3 + Acc 3 (Mag は使わない)
+    in_features: 6 # Gyro 3 + Acc 3 (Mag は使わない)。imu_features の設定で自動的に決まる (この値は使わない)
   foot_fusion:
     embed_dim: 128
   lower_body_net:

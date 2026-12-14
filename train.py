@@ -67,9 +67,10 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
         pose_loss_fn = SMPLPoseLoss(SMPLBank(config, device), lambdas=config.get('smpl_losses'))
     else:
         pose_loss_fn = PoseLoss(lambdas=config.get('losses')).to(device)
+    imu_cycle_ch = cy_cfg.get('imu_channels', 6)
     cycle_loss_fn = CycleLoss(
         pressure_nodes=cy_cfg.get('pressure_nodes', 112),
-        imu_channels=cy_cfg.get('imu_channels', 6),
+        imu_channels=imu_cycle_ch,
     ).to(device)
 
     # CycleLoss のデコーダーも学習対象に含める
@@ -92,6 +93,8 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
         pressure_clean_cfg=config.get('pressure_clean'),
         exclude_segments=ds_cfg.get('exclude_segments'),
         imu_augment_cfg=config.get('imu_augment'),
+        imu_features_cfg=config.get('imu_features'),
+        pressure_features_cfg=config.get('pressure_features'),
         ids=resolve_ids(config, 'train', ids),
     )
 
@@ -126,7 +129,8 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
             pos_std = batch['pos_std'].to(device)
 
             optimizer.zero_grad()
-            pred_pos, pred_rot, pred_contact, body_latent = model(lp, rp, imu, bp)
+            pf = batch['press_feat'].to(device) if 'press_feat' in batch else None
+            pred_pos, pred_rot, pred_contact, body_latent = model(lp, rp, imu, bp, pf)
 
             if target == 'smpl':
                 # pred_pos = SMPL の並進, pred_rot = 局所回転 (6D)
@@ -138,7 +142,8 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
                                                pos_mean=pos_mean, pos_std=pos_std)
             # 圧力の値のチャネルだけを再構成する (2 チャネル目は補間した mask)
             # IMU の取り付け向きの拡張をしたときは、回す前の IMU を循環損失の正解にする
-            imu_target = batch['imu_clean'].to(device) if 'imu_clean' in batch else imu
+            # imu_features で加えたチャネル (重力の向きなど) は再構成しない (先頭の Gyro, Acc だけ)
+            imu_target = (batch['imu_clean'].to(device) if 'imu_clean' in batch else imu)[..., :imu_cycle_ch]
             loss_cycle, _ = cycle_loss_fn(body_latent, lp[..., :1], rp[..., :1], imu_target)
             loss = loss_pose + cycle_w * loss_cycle
 
