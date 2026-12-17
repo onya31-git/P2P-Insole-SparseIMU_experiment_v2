@@ -64,11 +64,12 @@ def write_betas(config_path, updates):
     if i_subj is None:
         raise ValueError(f'{path} に smpl.subjects: がありません')
     ind_subj = indent(lines[i_subj])
-    end = next((i for i in range(i_subj + 1, len(lines))
-                if lines[i].strip() and not lines[i].lstrip().startswith('#') and indent(lines[i]) <= ind_subj),
-               len(lines))
 
     for key, betas in updates.items():
+        # 行数が変わることがあるので、subjects: の範囲は毎回求め直す
+        end = next((i for i in range(i_subj + 1, len(lines))
+                    if lines[i].strip() and not lines[i].lstrip().startswith('#') and indent(lines[i]) <= ind_subj),
+                   len(lines))
         i_key = next((i for i in range(i_subj + 1, end)
                       if re.match(rf'^\s+{re.escape(key)}:\s*(#.*)?$', lines[i], re.IGNORECASE)), None)
         if i_key is None:
@@ -84,9 +85,15 @@ def write_betas(config_path, updates):
                 break
         if i_b is None:
             raise ValueError(f'{path} の smpl.subjects.{key} に betas: の行がありません')
+        # リストが複数行に分かれていれば (フォーマッターが折り返した形)、"]" の行までをまとめて置き換える
+        i_end = i_b
+        if '[' in lines[i_b].split('#')[0] and ']' not in lines[i_b].split('#')[0]:
+            i_end = next((i for i in range(i_b + 1, end) if ']' in lines[i].split('#')[0]), None)
+            if i_end is None:
+                raise ValueError(f'{path} の smpl.subjects.{key}.betas のリストが閉じていません')
         nl = lines[i_b][len(lines[i_b].rstrip('\r\n')):]
         vals = ', '.join(f'{b:.4f}' for b in betas)
-        lines[i_b] = f'{" " * indent(lines[i_b])}betas: [{vals}] {BETAS_COMMENT}{nl}'
+        lines[i_b:i_end + 1] = [f'{" " * indent(lines[i_b])}betas: [{vals}] {BETAS_COMMENT}{nl}']
     with open(path, 'w', encoding='utf-8', newline='') as f:
         f.write(''.join(lines))
 

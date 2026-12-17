@@ -66,6 +66,7 @@ from dataset import imu_augment as imuaug
 from dataset import imu_features as imufeat
 from dataset import pressure_features as pfeat
 from dataset import sync_refine
+from dataset import time_augment as taug
 from utils.rotation import axis_angle_to_matrix, matrix_to_rot6d
 from utils.smpl import NUM_BETAS
 
@@ -335,7 +336,8 @@ class InsoleIMUDataset(Dataset):
                  exclude_calibration=True, sync_cfg=None, target='skeleton', smpl_cfg=None,
                  calib_cfg=None, ids=None, contact_source='pressure', canonical_heading=True,
                  floor_normalize=True, pressure_clean_cfg=None, exclude_segments=None,
-                 imu_augment_cfg=None, imu_features_cfg=None, pressure_features_cfg=None):
+                 imu_augment_cfg=None, imu_features_cfg=None, pressure_features_cfg=None,
+                 holdout_cfg=None, time_augment_cfg=None):
         """
         Parameters
         ----------
@@ -393,6 +395,12 @@ class InsoleIMUDataset(Dataset):
         pressure_features_cfg : dict or None
             config.yaml の pressure_features セクション (dataset/pressure_features.py)。有効なときは
             圧力の物理特徴量 ('press_feat' [T, 28], 正規化済み) をバッチに入れる。None なら無効。
+        holdout_cfg : dict or None
+            config.yaml の training.validation (dataset/time_augment.py の VAL_DEFAULTS)。mode='train' で
+            有効なとき、収録の一部のブロックを学習から除いて検証用にする (split_val() で検証用のデータセットを作る)。
+        time_augment_cfg : dict or None
+            config.yaml の time_augment (dataset/time_augment.py の DEFAULTS)。mode='train' のときだけ、
+            チャンクの開始位置をずらし、再生速度を変えて切り出す。None なら無効。
         """
         if target not in ('skeleton', 'smpl'):
             raise ValueError(f"target は 'skeleton' か 'smpl' です: {target}")
@@ -443,6 +451,22 @@ class InsoleIMUDataset(Dataset):
         self.press_feat = pfeat.merge_config(pressure_features_cfg)
         if self.press_feat['enabled']:
             print(f"[Dataset] 圧力の特徴量: {pfeat.config_flags(self.press_feat)}")
+        self.holdout = taug.merge_val_config(holdout_cfg)
+        self.holdout_on = mode == 'train' and bool(self.holdout['enabled'])
+        self.time_aug = taug.merge_config(time_augment_cfg)
+        self.time_augment = mode == 'train' and bool(self.time_aug['enabled'])
+        if self.time_augment:
+            if self.imu_feat['gravity'] or self.imu_feat['linear_acc'] or self.press_feat['enabled']:
+                raise ValueError("time_augment は imu_features の gravity / linear_acc、pressure_features と"
+                                 "併用できません (再生速度を変えたときの値の変換が未対応)")
+            c = self.time_aug
+            print(f"[Dataset] 時間方向の拡張: 開始位置のずらし {c['random_offset']}, "
+                  f"確率 {c['speed_prob']} で再生速度 {c['speed'][0]}〜{c['speed'][1]} 倍")
+        if self.holdout_on:
+            c = self.holdout
+            print(f"[Dataset] 検証用のブロック: {c['block_sec']} 秒ごとのブロックの {c['every']} 個に 1 個 "
+                  f"(前後 {c['margin_sec']} 秒は学習にも使わない)")
+        self.val_seqs, self.val_src, self.chunk_src = [], [], []
         if self.imu_augment:
             c = self.imu_aug
             print(f"[Dataset] IMU の取り付け向きの拡張: 確率 {c['prob']}, 縦の軸まわり ±{c['twist_deg']}°, "
@@ -786,6 +810,13 @@ class InsoleIMUDataset(Dataset):
                 print(f"  除外する区間: {self.exclude_segments[data_id]} s → {int((~valid).sum())} フレーム "
                       f"({(~valid).mean():.0%})")
                 info['excluded_frames'] = int((~valid).sum())
+            val_mask = None
+            if self.holdout_on:
+                # 検証用のブロック (training.validation)。統計量も学習に使う部分だけで計算する
+                val_mask, drop = taug.holdout_masks(len(skel_t), len(sessions), self.holdout, SKEL_FPS)
+                val_mask &= valid
+                valid = valid & ~drop
+                info['val_frames'] = int(val_mask.sum())
 
             aligned = {}
             for part, (_, imu, press) in raw.items():
@@ -847,7 +878,7 @@ class InsoleIMUDataset(Dataset):
 
             sessions.append(dict(data_id=data_id, key=key, pos=pos, rot=rot,
                                  imu=imu_combined, lp=press_fl, rp=press_fr, contact=contact,
-                                 lm=mask_fl, rm=mask_fr, valid=valid,
+                                 lm=mask_fl, rm=mask_fr, valid=valid, val=val_mask,
                                  betas=betas, smpl=smpl, tpose=tpose))
 
         # ------------------------------------------------------------------
@@ -906,14 +937,30 @@ class InsoleIMUDataset(Dataset):
         # ------------------------------------------------------------------
         # seq_len ごとのチャンクに分割
         # ------------------------------------------------------------------
-        all_seqs = []
-        for s in sessions:
+        self._sessions = sessions
+        all_seqs, self.chunk_src = self._make_chunks(sessions, 'valid')
+        if self.holdout_on:
+            self.val_seqs, self.val_src = self._make_chunks(sessions, 'val')
+            n_tr, n_val = len(all_seqs), len(self.val_seqs)
+            print(f"[Dataset] 検証用のチャンク {n_val} 個 / 学習 {n_tr} 個 ({n_val / max(1, n_tr + n_val):.1%})")
+        return all_seqs
+
+    def _make_chunks(self, sessions, mask_key):
+        """
+        s[mask_key] (有効なフレーム) の連続区間ごとに seq_len のチャンクに分割する。
+        戻り値: (チャンクのリスト, 切り出し元 [(収録の番号, 区間の開始, 区間の終わり, チャンクの開始)])
+        """
+        all_seqs, src = [], []
+        for si, s in enumerate(sessions):
             count = 0
+            mask = s[mask_key]
+            if mask is None:
+                continue
             # 使わない区間をまたがないよう、有効なフレームの連続区間ごとに分割する
-            edges = np.diff(np.concatenate([[0], s['valid'].astype(int), [0]]))
-            starts = [i for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))
+            edges = np.diff(np.concatenate([[0], mask.astype(int), [0]]))
+            starts = [(a, b, i) for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))
                       for i in range(a, b - self.seq_len, self.seq_len)]
-            for i in starts:
+            for a, b, i in starts:
                 e = i + self.seq_len
                 chunk = {
                     'data_id':        s['key'],                        # 正規化に使うキー
@@ -936,9 +983,54 @@ class InsoleIMUDataset(Dataset):
                     chunk['gt_smpl_joints'] = s['smpl']['joints'][i:e]     # [T, 24, 3]
                     chunk['gender'] = self.smpl_info[s['key']]['gender']
                 all_seqs.append(chunk)
+                src.append((si, int(a), int(b), int(i)))
                 count += 1
-            print(f"  ID={s['data_id']}: チャンク {count} 個 (累計 {len(all_seqs)})")
-        return all_seqs
+            if mask_key == 'valid':
+                print(f"  ID={s['data_id']}: チャンク {count} 個 (累計 {len(all_seqs)})")
+        return all_seqs, src
+
+    def split_val(self):
+        """検証用のブロック (training.validation) のデータセットを返す (データ拡張なし, 統計量は共通)。"""
+        import copy
+        if not self.holdout_on:
+            raise RuntimeError("training.validation が無効です")
+        v = copy.copy(self)
+        v.data_seqs, v.chunk_src = self.val_seqs, self.val_src
+        v.num_samples = len(v.data_seqs)
+        v.augment = v.imu_augment = v.time_augment = False
+        v.mode = 'val'
+        return v
+
+    def _time_augmented_chunk(self, idx, chunk):
+        """time_augment: 開始位置と再生速度を変えて、切り出し元の収録からチャンクを作り直す。"""
+        si, a, b, i = self.chunk_src[idx]
+        s = self._sessions[si]
+        rng = np.random.default_rng(np.random.randint(2 ** 31))
+        pos, f = taug.sample_positions(a, b, i, self.seq_len, self.time_aug, rng)
+        R = taug.resample
+        imu = R(s['imu'], pos)
+        if f != 1.0:
+            if 'acc_lp' not in s:
+                s['acc_lp'] = taug.moving_average(s['imu'][..., 3:6].astype(np.float64),
+                                                  int(taug.ACC_LP_SEC * SKEL_FPS))
+            imu = taug.scale_imu(imu, R(s['acc_lp'], pos), f)
+        new = dict(chunk)
+        new.update({
+            'left_pressure':  R(s['lp'], pos)[..., np.newaxis],
+            'right_pressure': R(s['rp'], pos)[..., np.newaxis],
+            'imu_data':       imu,
+            'gt_joint_pos':   R(s['pos'], pos),
+            'gt_joint_rot':   R(s['rot'], pos),
+            'gt_contact':     R(s['contact'], pos, nearest=True),
+        })
+        if 'left_mask' in chunk:
+            new['left_mask'] = R(s['lm'], pos)
+            new['right_mask'] = R(s['rm'], pos)
+        if 'gt_smpl_pose' in chunk:
+            new['gt_smpl_pose'] = R(s['smpl']['pose6d'], pos)
+            new['gt_smpl_trans'] = R(s['smpl']['trans'], pos)
+            new['gt_smpl_joints'] = R(s['smpl']['joints'], pos)
+        return new
 
     def _subject_betas(self, key):
         """config の smpl.subjects から被験者の β [10] を返す (無ければ 0)。"""
@@ -1436,6 +1528,8 @@ class InsoleIMUDataset(Dataset):
     def __getitem__(self, idx):
         """チャンクを被験者キーの統計量で正規化してテンソルにする。"""
         chunk = self.data_seqs[idx]
+        if self.time_augment:
+            chunk = self._time_augmented_chunk(idx, chunk)
         st = self.id_stats.get(chunk['data_id'], next(iter(self.id_stats.values())))
         norm = {
             'gt_joint_pos':   (st['pos_mean'], st['pos_std']),
@@ -1485,14 +1579,16 @@ def get_dataloader(data_path, batch_size=32, seq_len=64, mode='train',
                    num_workers=0, stats=None, sync_cfg=None, target='skeleton', smpl_cfg=None,
                    calib_cfg=None, ids=None, contact_source='pressure', canonical_heading=True,
                    floor_normalize=True, pressure_clean_cfg=None, exclude_segments=None,
-                   imu_augment_cfg=None, imu_features_cfg=None, pressure_features_cfg=None):
+                   imu_augment_cfg=None, imu_features_cfg=None, pressure_features_cfg=None,
+                   holdout_cfg=None, time_augment_cfg=None):
     dataset = InsoleIMUDataset(data_path, seq_len=seq_len, mode=mode, stats=stats,
                                sync_cfg=sync_cfg, target=target, smpl_cfg=smpl_cfg,
                                calib_cfg=calib_cfg, ids=ids, contact_source=contact_source,
                                canonical_heading=canonical_heading, floor_normalize=floor_normalize,
                                pressure_clean_cfg=pressure_clean_cfg, exclude_segments=exclude_segments,
                                imu_augment_cfg=imu_augment_cfg, imu_features_cfg=imu_features_cfg,
-                               pressure_features_cfg=pressure_features_cfg)
+                               pressure_features_cfg=pressure_features_cfg,
+                               holdout_cfg=holdout_cfg, time_augment_cfg=time_augment_cfg)
     return DataLoader(
         dataset,
         batch_size=batch_size,

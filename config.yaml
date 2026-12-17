@@ -13,9 +13,9 @@ dataset:
   #   train.py / test.py の --ids で一時的に上書きできる
   #   ※ D1〜D3 は使わない。収集システムの内部で圧力のオフセットを引いて記録しており (無負荷で 0 付近)、
   #     D4 以降 (オフセットを引かない生の値, 無負荷で約 310) と形式が違うため (2026-11-28 に決定。data/README.md)
-  #     D10 以降を加えるときはパターンを追加する
-  train_ids: ["D[4-9]S*A*"]
-  test_ids: ["D[4-9]S*T*"]
+  #     D10 以降は 2 桁なので別のパターンで指定する (D4〜D11 を使う。D8S1 は D1S1 と同じ被験者)
+  train_ids: ["D[4-9]S*A*", "D1[01]S*A*"]
+  test_ids: ["D[4-9]S*T*", "D1[01]S*T*"]
   # 使わない区間 {収録 ID: [[開始, 終了], ...]} (スケルトン時刻 [s]。終了 null なら最後まで)
   #   センサーのずれなど収録の一部だけに異常があるとき、その区間をチャンクと統計量から除く。
   #   同期・床の高さ・T ポーズは収録全体で求める。ずれの見つけ方は data/README.md の「センサーのずれ」
@@ -171,69 +171,25 @@ smpl:
       height_cm: 170
       weight_kg: 54
       waist_cm: 69
-      betas: [
-          1.3601,
-          -0.2001,
-          -0.2828,
-          0.1685,
-          0.0179,
-          0.1212,
-          -0.2743,
-          -0.1026,
-          -0.0194,
-          -0.0695,
-        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
+      betas: [1.3664, 1.6288, -0.4765, 0.4561, -0.2042, -0.0305, -0.5234, -0.2013, -0.1335, 0.0447] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
     D9S7: #
       gender: male # ※ 仮の値
       height_cm: 178
       weight_kg: 95
       waist_cm: 100
-      betas: [
-          1.3601,
-          -0.2001,
-          -0.2828,
-          0.1685,
-          0.0179,
-          0.1212,
-          -0.2743,
-          -0.1026,
-          -0.0194,
-          -0.0695,
-        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
+      betas: [-0.0590, -0.9410, -0.3685, 0.8959, -0.0255, 1.0691, -1.6489, -0.3068, -0.3401, -0.3047] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
     D10S8: #
       gender: male # ※ 仮の値
       height_cm: 165
       weight_kg: 67
       waist_cm: 85
-      betas: [
-          1.3601,
-          -0.2001,
-          -0.2828,
-          0.1685,
-          0.0179,
-          0.1212,
-          -0.2743,
-          -0.1026,
-          -0.0194,
-          -0.0695,
-        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
+      betas: [1.7235, -0.2190, -0.4297, 0.3513, 0.0209, 0.2735, -0.5423, -0.1681, -0.1018, -0.0628] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
     D11S9: #
       gender: male # ※ 仮の値
       height_cm: 163
       weight_kg: 54
       waist_cm: 72
-      betas: [
-          1.3601,
-          -0.2001,
-          -0.2828,
-          0.1685,
-          0.0179,
-          0.1212,
-          -0.2743,
-          -0.1026,
-          -0.0194,
-          -0.0695,
-        ] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
+      betas: [2.1502, 0.8406, -0.5574, 0.4074, -0.0929, 0.0555, -0.4961, -0.2057, -0.1028, 0.0075] # scripts/fit_betas.py で推定 (身長・体重・ウエスト)
 
 # SMPL フィッティング (scripts/fit_smpl.py)
 fit_smpl:
@@ -348,6 +304,16 @@ imu_augment:
   tilt_deg: 10.0 # ランダムな軸まわりに 0〜この角度 [deg] の一様乱数
   parts: [AL, AR, FL, FR, BC] # 対象のセンサー
 
+# 時間方向のデータ拡張 (dataset/time_augment.py。学習時のみ)
+#   チャンクの開始位置をランダムにずらし、再生速度を変えて切り出す (被験者ごとの動作の速さの違いに強くする)。
+#   再生速度を変えたときはジャイロに倍率、加速度の重力以外の成分に倍率の 2 乗を掛ける
+#   imu_features の gravity / linear_acc、pressure_features とは併用できない
+time_augment:
+  enabled: false
+  random_offset: true # チャンクの開始位置を ±seq_len/2 の範囲でずらす
+  speed_prob: 0.5 # 再生速度を変える確率
+  speed: [0.8, 1.25] # 再生速度の倍率の範囲 (対数一様)
+
 # IMU の特徴量 (dataset/imu_features.py)。設定を変えたら再学習が必要 (テスト時に学習時の設定と照合する)
 #   リアルタイム処理 (run_realtime.py) はまだ対応していない (有効なモデルを読むとエラーになる)
 imu_features:
@@ -374,6 +340,19 @@ training:
   num_epochs: 100
   cycle_loss_weight: 0.1
   seed: null # 乱数シード (比較実験用。null なら固定しない)
+  weight_decay: 0.0 # 0 より大きいと AdamW で重みを減衰させる (0 なら従来の Adam)
+  # 学習率のスケジュール (ステップごとに更新)。none: learning_rate のまま一定 (従来)
+  #   cosine: warmup_epochs の間は 0 から線形に上げ、その後 cosine で learning_rate × min_lr_ratio まで下げる
+  #   (一定のままだとエポックごとの検証の誤差が ±2〜5 mm 上下し、最後のエポックの良し悪しが運で決まっていた)
+  lr_schedule: { type: none, warmup_epochs: 0, min_lr_ratio: 0.01 }
+  save_every: 0 # このエポックごとに checkpoints/epoch_XXX.pth を残す (比較実験用。0 で残さない)
+  # 検証用のブロック (dataset/time_augment.py)。学習の収録を block_sec 秒のブロックに分け、every 個に 1 個を
+  #   学習から除いて検証に回し、検証の MPJPE が最も小さいエポックの重みを model.pth にする (最後は model_last.pth)
+  validation:
+    enabled: false
+    block_sec: 30.0
+    every: 8
+    margin_sec: 1.0 # 検証ブロックの前後この秒数は学習にも使わない
 
 test:
   batch_size: 1

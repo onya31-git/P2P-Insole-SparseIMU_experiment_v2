@@ -4,10 +4,12 @@
 処理内容:
     - センサー : data/raw/<収録>/sensor/<デバイス>/<録画>/<録画>.data.csv をそのままコピーし、
                  data/sensor/<split>/<ID>_<部位>.csv にリネームする
+                 (録画フォルダ名がデバイスによって 1〜2 秒ずれていれば最も近いものを使う)
     - スケルトン: data/raw/<収録>/skeleton/csv/<名前>.csv の区切り文字 ';' を ',' に、
                  改行を LF に変換して data/skeleton/<split>/<ID>_skeleton.csv に保存する
     - BVH       : data/raw/<収録>/skeleton/bvh/<名前>.bvh をそのままコピーし、
                  data/skeleton/<split>/<ID>_skeleton.bvh に保存する (SMPL フィッティングの入力)
+    (スケルトンの csv / bvh が skeleton/ の直下にあればそれを使う)
 
 新しい収録を追加するときは COLLECTIONS に対応表を追記する。
 
@@ -169,6 +171,41 @@ def convert_skeleton(src, dst):
             fout.write(line.replace(';', ','))
 
 
+def _hms_sec(name):
+    """録画フォルダ名 HHMMSS → 0 時からの秒 (形式が違えば None)。"""
+    if len(name) != 6 or not name.isdigit():
+        return None
+    return int(name[0:2]) * 3600 + int(name[2:4]) * 60 + int(name[4:6])
+
+
+def find_recording(device_dir, rec, tol_sec=2):
+    """デバイスのフォルダから録画 rec のフォルダを探す。
+
+    録画フォルダ名は記録開始の時刻 (秒) なので、デバイスによって 1 秒ずれることがある
+    (D8〜D10 の AB00 / AB04 など。先頭のタイムスタンプは 50 ms 以内で一致)。
+    同じ名前が無ければ tol_sec 秒以内で最も近い名前のフォルダを使う。
+    """
+    exact = device_dir / rec
+    if exact.is_dir() or not device_dir.is_dir():
+        return exact
+    t0 = _hms_sec(rec)
+    best = None
+    for d in device_dir.iterdir():
+        t = _hms_sec(d.name)
+        if d.is_dir() and t is not None and abs(t - t0) <= tol_sec:
+            if best is None or abs(t - t0) < abs(_hms_sec(best.name) - t0):
+                best = d
+    return best if best is not None else exact
+
+
+def find_skeleton(base, skel, ext):
+    """スケルトンのファイル: skeleton/<ext>/<名前>.<ext>。無ければ skeleton/<名前>.<ext> (D8 の配置)。"""
+    p = base / 'skeleton' / ext / f'{skel}.{ext}'
+    if not p.exists() and (base / 'skeleton' / f'{skel}.{ext}').exists():
+        return base / 'skeleton' / f'{skel}.{ext}'
+    return p
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--raw-dir', default=ROOT / 'data' / 'raw', type=Path)
@@ -181,14 +218,15 @@ def main():
         base = args.raw_dir / name
         for rec, skel, data_id, split in col['recordings']:
             for device, part in col['devices'].items():
-                src = base / 'sensor' / device / rec / f'{rec}.data.csv'
+                rec_dir = find_recording(base / 'sensor' / device, rec)
+                src = rec_dir / f'{rec_dir.name}.data.csv'
                 dst = args.out_dir / 'sensor' / split / f'{data_id}_{part}.csv'
                 tasks.append((shutil.copyfile, src, dst))
             if skel is not None:
-                src = base / 'skeleton' / 'csv' / f'{skel}.csv'
+                src = find_skeleton(base, skel, 'csv')
                 dst = args.out_dir / 'skeleton' / split / f'{data_id}_skeleton.csv'
                 tasks.append((convert_skeleton, src, dst))
-                src = base / 'skeleton' / 'bvh' / f'{skel}.bvh'
+                src = find_skeleton(base, skel, 'bvh')
                 dst = args.out_dir / 'skeleton' / split / f'{data_id}_skeleton.bvh'
                 tasks.append((shutil.copyfile, src, dst))
 

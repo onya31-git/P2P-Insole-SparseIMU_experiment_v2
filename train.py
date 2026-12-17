@@ -13,12 +13,17 @@ config.yaml の dataset.target で正解の形式を切り替える:
                損失を計算する (SMPLPoseLoss)。正解は data/smpl/ (scripts/fit_smpl.py で作成)
 
 出力:
-    outputs/checkpoints/model.pth   学習済み重み (エポックごとに上書き保存)
+    outputs/checkpoints/model.pth   学習済み重み (エポックごとに上書き保存。training.validation が有効なら
+                                    検証の MPJPE が最も小さいエポックの重み)
+    outputs/checkpoints/model_last.pth  最後のエポックの重み (training.validation が有効なとき)
+    outputs/checkpoints/val_history.json エポックごとの検証の MPJPE (training.validation が有効なとき)
+    outputs/checkpoints/epoch_XXX.pth   training.save_every エポックごとの重み (比較実験用)
     outputs/checkpoints/stats.json  正規化統計量 (test.py で使用)
     outputs/checkpoints/data_ids.json 学習に使った収録 ID (test.py がテストとの重複を確認する)
     outputs/sync/train.json         学習データの時刻同期結果
 """
 import json
+import math
 import random
 import argparse
 
@@ -75,7 +80,13 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
 
     # CycleLoss のデコーダーも学習対象に含める
     params = list(model.parameters()) + list(cycle_loss_fn.parameters())
-    optimizer = torch.optim.Adam(params, lr=tr_cfg.get('learning_rate', 1e-4))
+    lr, wd = tr_cfg.get('learning_rate', 1e-4), float(tr_cfg.get('weight_decay', 0.0) or 0.0)
+    if wd > 0:
+        # 重みの減衰 (AdamW, 勾配とは切り離して lr * wd の割合で毎ステップ縮める)
+        optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=wd)
+        print(f"[train] AdamW (weight_decay {wd})")
+    else:
+        optimizer = torch.optim.Adam(params, lr=lr)
 
     dataloader = get_dataloader(
         str(paths.data_dir),
@@ -95,8 +106,14 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
         imu_augment_cfg=config.get('imu_augment'),
         imu_features_cfg=config.get('imu_features'),
         pressure_features_cfg=config.get('pressure_features'),
+        holdout_cfg=tr_cfg.get('validation'),
+        time_augment_cfg=config.get('time_augment'),
         ids=resolve_ids(config, 'train', ids),
     )
+    val_loader = None
+    if dataloader.dataset.holdout_on:
+        val_loader = torch.utils.data.DataLoader(dataloader.dataset.split_val(),
+                                                 batch_size=tr_cfg.get('batch_size', 32), shuffle=False)
 
     with open(paths.data_ids, 'w', encoding='utf-8') as f:
         json.dump({'train': dataloader.dataset.data_ids}, f, indent=2)
@@ -113,6 +130,10 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
 
     cycle_w = tr_cfg.get('cycle_loss_weight', 0.1)
     num_epochs = tr_cfg.get('num_epochs', 50)
+    scheduler = make_scheduler(optimizer, tr_cfg.get('lr_schedule'), num_epochs, len(dataloader))
+    save_every = int(tr_cfg.get('save_every', 0) or 0)
+    ckpt_dir = paths.weights.parent
+    best, history = float('inf'), []
 
     for epoch in range(num_epochs):
         model.train()
@@ -149,14 +170,79 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
 
             loss.backward()
             optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
 
             if batch_idx % 10 == 0:
                 extra = (f", MPJPE {info['mpjpe_mm']:.1f} mm, Rot {info['rot_deg']:.1f} deg"
                          if 'mpjpe_mm' in info else '')
                 print(f"Epoch [{epoch+1}/{num_epochs}], Step [{batch_idx}], Loss: {loss.item():.4f}{extra}")
+        if scheduler is not None:
+            print(f"Epoch [{epoch+1}/{num_epochs}] 学習率 {optimizer.param_groups[0]['lr']:.2e}")
 
-        torch.save(model.state_dict(), paths.weights)
-        print(f"Epoch [{epoch+1}/{num_epochs}] 終了: 重みを '{paths.weights}' に保存しました。")
+        if save_every and (epoch + 1) % save_every == 0:
+            torch.save(model.state_dict(), ckpt_dir / f'epoch_{epoch + 1:03d}.pth')
+        if val_loader is None:
+            torch.save(model.state_dict(), paths.weights)
+            print(f"Epoch [{epoch+1}/{num_epochs}] 終了: 重みを '{paths.weights}' に保存しました。")
+            continue
+        val = validate(model, val_loader, pose_loss_fn, target, device)
+        history.append({'epoch': epoch + 1, **val})
+        torch.save(model.state_dict(), ckpt_dir / 'model_last.pth')
+        mark = ''
+        if val['mpjpe_mm'] < best:
+            best = val['mpjpe_mm']
+            torch.save(model.state_dict(), paths.weights)
+            mark = f" → 最良のため '{paths.weights}' に保存"
+        print(f"Epoch [{epoch+1}/{num_epochs}] 終了: 検証 MPJPE {val['mpjpe_mm']:.2f} mm, "
+              f"Rot {val['rot_deg']:.2f} deg{mark}")
+        with open(ckpt_dir / 'val_history.json', 'w', encoding='utf-8') as f:
+            json.dump(history, f, indent=1)
+
+
+def make_scheduler(optimizer, cfg, num_epochs, steps_per_epoch):
+    """training.lr_schedule から学習率のスケジューラーを作る (ステップごとに更新)。type: none なら None。
+    cosine: warmup_epochs の間は 0 から線形に上げ、その後 cosine で learning_rate × min_lr_ratio まで下げる。"""
+    cfg = cfg or {}
+    kind = str(cfg.get('type', 'none') or 'none').lower()
+    if kind == 'none':
+        return None
+    if kind != 'cosine':
+        raise ValueError(f"training.lr_schedule.type は none / cosine です: {kind}")
+    total = max(1, num_epochs * steps_per_epoch)
+    warm = int(round(float(cfg.get('warmup_epochs', 0) or 0) * steps_per_epoch))
+    min_ratio = float(cfg.get('min_lr_ratio', 0.01))
+
+    def factor(step):
+        if step < warm:
+            return (step + 1) / warm
+        t = min(1.0, (step - warm) / max(1, total - warm))
+        return min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * t))
+
+    print(f"[train] 学習率のスケジュール: cosine (warmup {warm} ステップ, 最後は × {min_ratio}, 全 {total} ステップ)")
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
+def validate(model, loader, pose_loss_fn, target, device):
+    """検証用のブロックの MPJPE [mm] と回転誤差 [deg] (チャンク数で重み付けした平均)。"""
+    if target != 'smpl':
+        raise NotImplementedError("training.validation は target: smpl のときだけ使えます")
+    model.eval()
+    tot = {'mpjpe_mm': 0.0, 'rot_deg': 0.0}
+    n = 0
+    with torch.no_grad():
+        for batch in loader:
+            lp, rp = batch['left_pressure'].to(device), batch['right_pressure'].to(device)
+            imu, bp = batch['imu_data'].to(device), batch['body_params'].to(device)
+            pf = batch['press_feat'].to(device) if 'press_feat' in batch else None
+            pred_pos, pred_rot, pred_contact, _ = model(lp, rp, imu, bp, pf)
+            sb = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
+            _, info, _ = pose_loss_fn(pred_pos, pred_rot, pred_contact, sb)
+            b = lp.shape[0]
+            for k in tot:
+                tot[k] += info[k] * b
+            n += b
+    return {k: v / max(n, 1) for k, v in tot.items()}
 
 
 if __name__ == '__main__':
