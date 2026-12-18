@@ -91,17 +91,17 @@ class PressureEncoder(nn.Module):
         right_pressure: [B, T, Np, C]
         left_extra, right_extra: [B, T, extra_dim] (extra_dim > 0 のとき)
         """
-        # Encode spatial features
-        left_spatial = self.graph_encoder(left_pressure)   # [B, T, spatial_out_dim]
-        right_spatial = self.graph_encoder(right_pressure) # [B, T, spatial_out_dim]
+        # 左右は同じエンコーダーを共有するので、バッチ方向にまとめて 1 回で通す
+        # (左右を別々に呼ぶのと同じ計算。GRU の逐次処理の回数が減るため速い)
+        B = left_pressure.shape[0]
+        spatial = self.graph_encoder(torch.cat([left_pressure, right_pressure], dim=0))  # [2B, T, spatial_out_dim]
         if self.extra_dim:
-            left_spatial = torch.cat([left_spatial, left_extra], dim=-1)
-            right_spatial = torch.cat([right_spatial, right_extra], dim=-1)
-        
+            spatial = torch.cat([spatial, torch.cat([left_extra, right_extra], dim=0)], dim=-1)
+
         # Encode temporal features
-        left_feat = self.temporal_encoder(left_spatial)    # [B, T, temporal_dim]
-        right_feat = self.temporal_encoder(right_spatial)  # [B, T, temporal_dim]
-        
+        feat = self.temporal_encoder(spatial)              # [2B, T, temporal_dim]
+        left_feat, right_feat = feat[:B], feat[B:]
+
         return left_feat, right_feat
 
 if __name__ == '__main__':

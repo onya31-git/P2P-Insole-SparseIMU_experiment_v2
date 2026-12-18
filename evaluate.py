@@ -19,7 +19,8 @@ dataset.target = smpl のときは outputs/results/smpl_predictions.npz から�
     MPJPE        : SMPL の関節位置の誤差 [mm] (22 関節 / 24 関節, 骨盤をそろえた値も)
     PVE          : メッシュの頂点誤差 [mm]
     Rot error    : 局所回転 / グローバル回転の角度差 [deg], SIP 誤差 (股関節・肩のグローバル回転)
-    Jerk         : 関節の加加速度 [m/s^3] (ジッター)。予測はチャンク (2 秒) の境目で不連続になりうる
+    Jerk         : 関節の加加速度 [m/s^3] (ジッター)。test.stride: null (従来の分割) では予測がチャンク (2 秒) の
+                   境目で不連続になる
     Foot speed   : 正解で接地しているフレームの足の速さ [cm/s] (足の滑り)
     mocap MPJPE  : 元の mocap の 16 関節との誤差 [mm]。正解 SMPL 自体の誤差 (フィッティング誤差) も併記
 """

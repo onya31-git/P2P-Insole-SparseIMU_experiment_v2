@@ -42,21 +42,15 @@ class IMUEncoder(nn.Module):
         imu_data: [B, T, 5, F]
         Assume order: 0:LeftWrist, 1:RightWrist, 2:LeftAnkle, 3:RightAnkle, 4:Pelvis
         """
-        lw = imu_data[:, :, 0, :]
-        rw = imu_data[:, :, 1, :]
-        la = imu_data[:, :, 2, :]
-        ra = imu_data[:, :, 3, :]
-        pelvis = imu_data[:, :, 4, :]
-        
-        # Encode with shared limb encoder
-        lw_feat = self.limb_encoder(lw)
-        rw_feat = self.limb_encoder(rw)
-        la_feat = self.limb_encoder(la)
-        ra_feat = self.limb_encoder(ra)
-        
+        B, T, _, F = imu_data.shape
+        # 手首・足首の 4 つは同じエンコーダーを共有するので、バッチ方向にまとめて 1 回で通す
+        # (4 回に分けて呼ぶのと同じ計算。GRU の逐次処理の回数が減るため速い)
+        limbs = imu_data[:, :, :4, :].permute(2, 0, 1, 3).reshape(4 * B, T, F)   # [4B, T, F]
+        lw_feat, rw_feat, la_feat, ra_feat = self.limb_encoder(limbs).view(4, B, T, -1).unbind(0)
+
         # Encode pelvis
-        pelvis_feat = self.pelvis_encoder(pelvis)
-        
+        pelvis_feat = self.pelvis_encoder(imu_data[:, :, 4, :])
+
         return lw_feat, rw_feat, la_feat, ra_feat, pelvis_feat
 
 if __name__ == '__main__':

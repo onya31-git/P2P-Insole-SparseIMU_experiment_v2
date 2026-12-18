@@ -26,6 +26,8 @@
                                 (SMPL 関節 + フィッティング時のオフセット。gt_fit_mocap は正解の SMPL から計算)
         gt_mocap_pos            [N, 18, 3]  mocap の関節位置 [mm] (元のスケルトン CSV)
         betas [N, 10], gender [N], subject [N], pred_contact / gt_contact [N, 2]
+        recording [N], frame [N]   収録 ID と、収録の中のフレームの番号 (スライド窓推論と従来の分割の比較用)
+    config の test.stride を指定すると、窓をずらしながら推論して重なりを平均する (スライド窓推論。test_smpl)
 """
 import json
 import argparse
@@ -138,68 +140,156 @@ def check_overlap(paths, test_ids):
               f"(学習に使った収録: {train_ids})")
 
 
+BLENDS = ('center', 'hann')
+BLEND_EPS = 1e-3   # 窓の重みの下限 (どの窓でも重みが小さい区間 = 収録の端でも予測が残るように)
+
+
+def window_starts(a, b, W, stride):
+    """
+    区間 [a, b) から長さ W の窓の開始位置を返す。
+    stride None: 従来の分割 (重ならない W フレームごと。区間の最後の W フレーム以下は使わない)。
+    stride 指定: stride フレームごとにずらし、最後の窓を区間の終わりにそろえて最後のフレームまで推論する。
+    """
+    if stride is None:
+        return list(range(a, b - W, W))
+    if b - a < W:
+        return []
+    starts = list(range(a, b - W + 1, stride))
+    if starts[-1] != b - W:
+        starts.append(b - W)
+    return starts
+
+
+def window_weight(W, stride, blend):
+    """
+    窓の中の位置ごとの重み [W]。重なった窓の予測はこの重みで平均する。
+    center: 窓の中央の stride フレームだけを使う (両側に文脈がある部分) / hann: 中央ほど大きい重み (なめらかにつなぐ)
+    """
+    if blend not in BLENDS:
+        raise ValueError(f"test.blend は {BLENDS} のどれかです: {blend}")
+    w = np.full(W, BLEND_EPS, dtype=np.float64)
+    if stride is None or stride >= W:
+        w[:] = 1.0
+    elif blend == 'center':
+        a = (W - stride) // 2
+        w[a:a + stride] = 1.0
+    else:
+        w += np.sin(np.pi * (np.arange(W) + 0.5) / W) ** 2
+    return w
+
+
+def predict_sessions(model, dataset, device, stride=None, blend='center', batch_size=32, log=print):
+    """
+    収録ごとに長さ seq_len の窓をずらしながら推論し、重なった窓の予測を重み付き平均でつなぐ。
+    戻り値: [(収録の番号, 推論したフレームの番号 [N], 並進 [N, 3], 局所回転 6D [N, 24, 6], 接地 logits [N, 2]), ...]
+    回転は 6D 表現のまま平均する (順運動学の rot6d_to_matrix で正規直交化される)。
+    """
+    W = dataset.seq_len
+    w = torch.as_tensor(window_weight(W, stride, blend), dtype=torch.float32, device=device)
+    results, n_win = [], 0
+    for si, s in enumerate(dataset.sessions):
+        n = len(s['valid'])
+        acc_t = torch.zeros(n, 3, device=device)
+        acc_r = torch.zeros(n, 24, 6, device=device)
+        acc_c = torch.zeros(n, 2, device=device)
+        acc_w = torch.zeros(n, device=device)
+        starts = [i for a, b in dataset.segments(si) for i in window_starts(a, b, W, stride)]
+        for k in range(0, len(starts), batch_size):
+            group = starts[k:k + batch_size]
+            items = [dataset.window(si, i, i + W) for i in group]
+            batch = {key: torch.stack([it[key] for it in items]).to(device)
+                     for key in ('left_pressure', 'right_pressure', 'imu_data', 'body_params', 'press_feat')
+                     if key in items[0]}
+            with torch.no_grad():
+                trans, pose6d, contact, _ = model(batch['left_pressure'], batch['right_pressure'],
+                                                  batch['imu_data'], batch['body_params'],
+                                                  batch.get('press_feat'))
+            for b, i in enumerate(group):
+                acc_t[i:i + W] += w[:, None] * trans[b]
+                acc_r[i:i + W] += w[:, None, None] * pose6d[b]
+                acc_c[i:i + W] += w[:, None] * contact[b]
+                acc_w[i:i + W] += w
+        n_win += len(starts)
+        frames = torch.nonzero(acc_w > 0)[:, 0]
+        if len(frames) == 0:
+            continue
+        ww = acc_w[frames]
+        results.append((si, frames.cpu().numpy(), acc_t[frames] / ww[:, None],
+                        acc_r[frames] / ww[:, None, None], acc_c[frames] / ww[:, None]))
+    mode = '従来の分割 (重なり無し)' if stride is None else f'スライド窓 (stride {stride}, {blend})'
+    log(f"[test] {mode}: 窓 {n_win} 個, {sum(len(r[1]) for r in results)} フレーム")
+    return results
+
+
 def test_smpl(config, paths, model, dataloader, device):
-    """SMPL のパラメータを推定し、関節位置・mocap 相当の関節位置とあわせて npz に保存する。"""
+    """
+    SMPL のパラメータを推定し、関節位置・mocap 相当の関節位置とあわせて npz に保存する。
+    config の test.stride を指定すると、窓を stride フレームずつずらして推論し、重なりを test.blend の重みで
+    平均する (スライド窓推論。窓の端の片側にしか文脈が無いフレームの誤差と、窓の境目の不連続を減らす)。
+    null なら従来どおり重ならない seq_len フレームごとに推論する。
+    """
+    te_cfg = config.get('test') or {}
+    stride = te_cfg.get('stride')
+    stride = int(stride) if stride else None
+    blend = te_cfg.get('blend', 'center')
+    dataset = dataloader.dataset
     bank = SMPLBank(config, device)
-    smpl_info = dataloader.dataset.smpl_info
+    smpl_info = dataset.smpl_info
     parent_frame = [0 if p < 0 else p for p in PARENTS]
 
     keys = ['pred_poses', 'gt_poses', 'pred_trans', 'gt_trans', 'pred_joints', 'gt_joints',
             'pred_mocap', 'gt_fit_mocap', 'gt_mocap_pos', 'betas', 'gender', 'subject',
-            'pred_contact', 'gt_contact']
+            'recording', 'frame', 'pred_contact', 'gt_contact']
     out = {k: [] for k in keys}
 
+    model.eval()
+    preds = predict_sessions(model, dataset, device, stride, blend,
+                             batch_size=int(te_cfg.get('infer_batch_size', 32)))
+    fk_chunk = 2048
     with torch.no_grad():
-        for batch_idx, batch in enumerate(dataloader):
-            lp = batch['left_pressure'].to(device)
-            rp = batch['right_pressure'].to(device)
-            imu = batch['imu_data'].to(device)
-            bp = batch['body_params'].to(device)
-            pred_trans, pred_6d, pred_contact, _ = model(lp, rp, imu, bp, batch['press_feat'].to(device) if 'press_feat' in batch else None)
-
-            B, T = pred_trans.shape[:2]
-            genders, subjects = list(batch['gender']), list(batch['data_id'])
-            J_rest = bank.rest_joints(bp, genders)[:, None]                       # [B, 1, 24, 3]
-            offsets = torch.stack([torch.as_tensor(smpl_info[s]['offsets']) for s in subjects]).to(device)
-            offsets = offsets[:, None]                                            # [B, 1, 24, 3]
+        for si, frames, pred_trans, pred_6d, pred_contact in preds:
+            s = dataset.sessions[si]
+            key, gender = s['key'], smpl_info[s['key']]['gender']
+            betas = torch.as_tensor(np.asarray(s['betas']), dtype=torch.float32, device=device)[None]
+            J_rest = bank.rest_joints(betas, [gender])                            # [1, 24, 3]
+            offsets = torch.as_tensor(smpl_info[key]['offsets'], dtype=torch.float32, device=device)[None]
 
             def run(trans, pose_6d):
-                R = rot6d_to_matrix(pose_6d)
+                R = rot6d_to_matrix(pose_6d)                                      # [n, 24, 3, 3]
                 G, J = bank.forward_kinematics(R, J_rest)
-                J = J + trans[:, :, None]
-                mocap = J + (G[:, :, parent_frame] @ offsets[..., None])[..., 0]
-                return matrix_to_axis_angle(R).reshape(B, T, -1), J, mocap
+                J = J + trans[:, None]
+                mocap = J + (G[:, parent_frame] @ offsets[..., None])[..., 0]
+                return matrix_to_axis_angle(R).reshape(len(R), -1), J, mocap
 
-            p_aa, p_J, p_mocap = run(pred_trans, pred_6d)
-            gt_trans = batch['gt_smpl_trans'].to(device)
-            g_aa, _, g_mocap = run(gt_trans, batch['gt_smpl_pose'].to(device))
-
-            # mocap の関節位置を mm に戻す
-            st_mean = batch['pos_mean'].unsqueeze(1)
-            st_std = batch['pos_std'].unsqueeze(1)
-            gt_mocap_mm = batch['gt_joint_pos'] * st_std + st_mean
-
-            flat = lambda x: x.reshape((B * T,) + tuple(x.shape[2:])).cpu().numpy()  # noqa: E731
-            out['pred_poses'].append(flat(p_aa))
-            out['gt_poses'].append(flat(g_aa))
-            out['pred_trans'].append(flat(pred_trans))
-            out['gt_trans'].append(flat(gt_trans))
-            out['pred_joints'].append(flat(p_J))
-            out['gt_joints'].append(flat(batch['gt_smpl_joints']))
-            out['pred_mocap'].append(flat(p_mocap))
-            out['gt_fit_mocap'].append(flat(g_mocap))
-            out['gt_mocap_pos'].append(flat(gt_mocap_mm))
-            out['betas'].append(np.repeat(bp.cpu().numpy(), T, axis=0))
-            out['gender'].append(np.repeat(np.array(genders), T))
-            out['subject'].append(np.repeat(np.array(subjects), T))
-            out['pred_contact'].append(flat(torch.sigmoid(pred_contact)))
-            out['gt_contact'].append(flat(batch['gt_contact']))
-
-            if batch_idx % 10 == 0:
-                print(f"Test Step [{batch_idx}] processed")
+            for c in range(0, len(frames), fk_chunk):
+                f = frames[c:c + fk_chunk]
+                n = len(f)
+                gt = lambda x: torch.as_tensor(np.asarray(x[f]), dtype=torch.float32, device=device)  # noqa: E731
+                p_trans, p_6d = pred_trans[c:c + fk_chunk], pred_6d[c:c + fk_chunk]
+                p_aa, p_J, p_mocap = run(p_trans, p_6d)
+                g_trans = gt(s['smpl']['trans'])
+                g_aa, _, g_mocap = run(g_trans, gt(s['smpl']['pose6d']))
+                np_ = lambda x: x.cpu().numpy()  # noqa: E731
+                out['pred_poses'].append(np_(p_aa))
+                out['gt_poses'].append(np_(g_aa))
+                out['pred_trans'].append(np_(p_trans))
+                out['gt_trans'].append(np_(g_trans))
+                out['pred_joints'].append(np_(p_J))
+                out['gt_joints'].append(np.asarray(s['smpl']['joints'][f]))
+                out['pred_mocap'].append(np_(p_mocap))
+                out['gt_fit_mocap'].append(np_(g_mocap))
+                out['gt_mocap_pos'].append(np.asarray(s['pos'][f]))              # mocap の関節位置 [mm]
+                out['betas'].append(np.repeat(np_(betas), n, axis=0))
+                out['gender'].append(np.repeat(np.array([gender]), n))
+                out['subject'].append(np.repeat(np.array([key]), n))
+                out['recording'].append(np.repeat(np.array([s['data_id']]), n))
+                out['frame'].append(f.astype(np.int64))
+                out['pred_contact'].append(np_(torch.sigmoid(pred_contact[c:c + fk_chunk])))
+                out['gt_contact'].append(np.asarray(s['contact'][f]))
 
     print("============\nTest Complete. Processing finished.\n============")
-    res = {k: np.concatenate(v).astype(np.float32) if k not in ('gender', 'subject') else np.concatenate(v)
+    res = {k: (np.concatenate(v) if k in ('gender', 'subject', 'recording', 'frame')
+               else np.concatenate(v).astype(np.float32))
            for k, v in out.items()}
     res['mocap_framerate'] = np.array(100.0)
     np.savez_compressed(paths.smpl_pred, **res)

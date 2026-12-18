@@ -17,11 +17,14 @@ config.yaml の dataset.target で正解の形式を切り替える:
                                     検証の MPJPE が最も小さいエポックの重み)
     outputs/checkpoints/model_last.pth  最後のエポックの重み (training.validation が有効なとき)
     outputs/checkpoints/val_history.json エポックごとの検証の MPJPE (training.validation が有効なとき)
-    outputs/checkpoints/epoch_XXX.pth   training.save_every エポックごとの重み (比較実験用)
+    outputs/checkpoints/epoch_XXX.pth   training.save_every エポックごとの重み (比較実験用。
+                                    training.ema が有効なら EMA の重み epoch_XXX_ema.pth も)
+    outputs/checkpoints/model_raw.pth   EMA を使わない重み (training.ema が有効なとき。model.pth は EMA の重み)
     outputs/checkpoints/stats.json  正規化統計量 (test.py で使用)
     outputs/checkpoints/data_ids.json 学習に使った収録 ID (test.py がテストとの重複を確認する)
     outputs/sync/train.json         学習データの時刻同期結果
 """
+import copy
 import json
 import math
 import random
@@ -134,6 +137,9 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
     save_every = int(tr_cfg.get('save_every', 0) or 0)
     ckpt_dir = paths.weights.parent
     best, history = float('inf'), []
+    ema = ModelEMA.from_config(model, tr_cfg.get('ema'))
+    # テスト・リアルタイム処理で使う重み (EMA が有効なら EMA の重み)
+    deployed = ema.model if ema is not None else model
 
     for epoch in range(num_epochs):
         model.train()
@@ -172,6 +178,8 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
             optimizer.step()
             if scheduler is not None:
                 scheduler.step()
+            if ema is not None:
+                ema.update(model)
 
             if batch_idx % 10 == 0:
                 extra = (f", MPJPE {info['mpjpe_mm']:.1f} mm, Rot {info['rot_deg']:.1f} deg"
@@ -182,22 +190,62 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
 
         if save_every and (epoch + 1) % save_every == 0:
             torch.save(model.state_dict(), ckpt_dir / f'epoch_{epoch + 1:03d}.pth')
+            if ema is not None:
+                torch.save(ema.model.state_dict(), ckpt_dir / f'epoch_{epoch + 1:03d}_ema.pth')
+        if ema is not None:
+            # EMA を使わない重み (比較用)
+            torch.save(model.state_dict(), ckpt_dir / 'model_raw.pth')
         if val_loader is None:
-            torch.save(model.state_dict(), paths.weights)
-            print(f"Epoch [{epoch+1}/{num_epochs}] 終了: 重みを '{paths.weights}' に保存しました。")
+            torch.save(deployed.state_dict(), paths.weights)
+            print(f"Epoch [{epoch+1}/{num_epochs}] 終了: {'EMA の' if ema is not None else ''}"
+                  f"重みを '{paths.weights}' に保存しました。")
             continue
-        val = validate(model, val_loader, pose_loss_fn, target, device)
+        val = validate(deployed, val_loader, pose_loss_fn, target, device)
         history.append({'epoch': epoch + 1, **val})
-        torch.save(model.state_dict(), ckpt_dir / 'model_last.pth')
+        torch.save(deployed.state_dict(), ckpt_dir / 'model_last.pth')
         mark = ''
         if val['mpjpe_mm'] < best:
             best = val['mpjpe_mm']
-            torch.save(model.state_dict(), paths.weights)
+            torch.save(deployed.state_dict(), paths.weights)
             mark = f" → 最良のため '{paths.weights}' に保存"
         print(f"Epoch [{epoch+1}/{num_epochs}] 終了: 検証 MPJPE {val['mpjpe_mm']:.2f} mm, "
               f"Rot {val['rot_deg']:.2f} deg{mark}")
         with open(ckpt_dir / 'val_history.json', 'w', encoding='utf-8') as f:
             json.dump(history, f, indent=1)
+
+
+class ModelEMA:
+    """
+    重みの指数移動平均 (EMA)。学習率一定の学習では最後のエポックの重みがステップごとの揺れを含むため、
+    直近の重みを平均した重みを使う (training.ema)。更新は optimizer.step() のたび:
+        ema ← d · ema + (1 − d) · 重み,  d = min(decay, (1 + n) / (10 + n))   (n: 更新の回数)
+    学習の初期は d を小さくして、初期値 (ランダムな重み) が残らないようにする。
+    """
+    def __init__(self, model, decay=0.999):
+        self.model = copy.deepcopy(model).eval()
+        for p in self.model.parameters():
+            p.requires_grad_(False)
+        self.decay, self.updates = float(decay), 0
+
+    @classmethod
+    def from_config(cls, model, cfg):
+        cfg = cfg or {}
+        if not cfg.get('enabled', False):
+            return None
+        ema = cls(model, cfg.get('decay', 0.999))
+        print(f"[train] 重みの EMA: decay {ema.decay} (model.pth は EMA の重み, model_raw.pth は EMA なし)")
+        return ema
+
+    @torch.no_grad()
+    def update(self, model):
+        self.updates += 1
+        d = min(self.decay, (1 + self.updates) / (10 + self.updates))
+        src = model.state_dict()
+        for k, v in self.model.state_dict().items():
+            if v.dtype.is_floating_point:
+                v.lerp_(src[k], 1.0 - d)
+            else:
+                v.copy_(src[k])
 
 
 def make_scheduler(optimizer, cfg, num_epochs, steps_per_epoch):

@@ -953,41 +953,67 @@ class InsoleIMUDataset(Dataset):
         all_seqs, src = [], []
         for si, s in enumerate(sessions):
             count = 0
-            mask = s[mask_key]
-            if mask is None:
-                continue
             # 使わない区間をまたがないよう、有効なフレームの連続区間ごとに分割する
-            edges = np.diff(np.concatenate([[0], mask.astype(int), [0]]))
-            starts = [(a, b, i) for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))
+            # ※ 区間の最後の seq_len フレーム以下は使われない (range の終わりが b - seq_len のため。
+            #   学習の結果を変えないよう、従来の分割のまま。テストのスライド窓推論 (test.stride) は最後まで使う)
+            starts = [(a, b, i) for a, b in self._segments(s, mask_key)
                       for i in range(a, b - self.seq_len, self.seq_len)]
             for a, b, i in starts:
-                e = i + self.seq_len
-                chunk = {
-                    'data_id':        s['key'],                        # 正規化に使うキー
-                    'left_pressure':  s['lp'][i:e, :, np.newaxis],     # [T, 112, 1]
-                    'right_pressure': s['rp'][i:e, :, np.newaxis],     # [T, 112, 1]
-                    'imu_data':       s['imu'][i:e],                   # [T, 5, F] (F = imu_features.num_features)
-                    'gt_joint_pos':   s['pos'][i:e],                   # [T, J, 3]
-                    'gt_joint_rot':   s['rot'][i:e],                   # [T, J, 6]
-                    'gt_contact':     s['contact'][i:e],               # [T, 2] 左, 右
-                    'body_params':    s['betas'],                      # [10] 体型 β
-                }
-                if s['pf'] is not None:
-                    chunk['press_feat'] = s['pf'][i:e]                 # [T, 28] 圧力の物理特徴量
-                if s['lm'] is not None:
-                    chunk['left_mask'] = s['lm'][i:e]                  # [T, 112] 補間した mask
-                    chunk['right_mask'] = s['rm'][i:e]
-                if s['smpl'] is not None:
-                    chunk['gt_smpl_pose'] = s['smpl']['pose6d'][i:e]       # [T, 24, 6]
-                    chunk['gt_smpl_trans'] = s['smpl']['trans'][i:e]       # [T, 3]
-                    chunk['gt_smpl_joints'] = s['smpl']['joints'][i:e]     # [T, 24, 3]
-                    chunk['gender'] = self.smpl_info[s['key']]['gender']
-                all_seqs.append(chunk)
+                all_seqs.append(self._chunk(s, i, i + self.seq_len))
                 src.append((si, int(a), int(b), int(i)))
                 count += 1
             if mask_key == 'valid':
                 print(f"  ID={s['data_id']}: チャンク {count} 個 (累計 {len(all_seqs)})")
         return all_seqs, src
+
+    @staticmethod
+    def _segments(s, mask_key='valid'):
+        """s[mask_key] (有効なフレーム) の連続区間 [(開始, 終わり), ...] (終わりは含まない)。"""
+        mask = s[mask_key]
+        if mask is None:
+            return []
+        edges = np.diff(np.concatenate([[0], mask.astype(int), [0]]))
+        return [(int(a), int(b)) for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))]
+
+    def _chunk(self, s, i, e):
+        """収録 s のフレーム [i, e) のチャンク (正規化前の numpy 配列の dict)。"""
+        chunk = {
+            'data_id':        s['key'],                        # 正規化に使うキー
+            'left_pressure':  s['lp'][i:e, :, np.newaxis],     # [T, 112, 1]
+            'right_pressure': s['rp'][i:e, :, np.newaxis],     # [T, 112, 1]
+            'imu_data':       s['imu'][i:e],                   # [T, 5, F] (F = imu_features.num_features)
+            'gt_joint_pos':   s['pos'][i:e],                   # [T, J, 3]
+            'gt_joint_rot':   s['rot'][i:e],                   # [T, J, 6]
+            'gt_contact':     s['contact'][i:e],               # [T, 2] 左, 右
+            'body_params':    s['betas'],                      # [10] 体型 β
+        }
+        if s['pf'] is not None:
+            chunk['press_feat'] = s['pf'][i:e]                 # [T, 28] 圧力の物理特徴量
+        if s['lm'] is not None:
+            chunk['left_mask'] = s['lm'][i:e]                  # [T, 112] 補間した mask
+            chunk['right_mask'] = s['rm'][i:e]
+        if s['smpl'] is not None:
+            chunk['gt_smpl_pose'] = s['smpl']['pose6d'][i:e]       # [T, 24, 6]
+            chunk['gt_smpl_trans'] = s['smpl']['trans'][i:e]       # [T, 3]
+            chunk['gt_smpl_joints'] = s['smpl']['joints'][i:e]     # [T, 24, 3]
+            chunk['gender'] = self.smpl_info[s['key']]['gender']
+        return chunk
+
+    # ------------------------------------------------------------------
+    # スライド窓推論 (test.py) 用: チャンクの区切りに関係なく、収録の任意の区間を取り出す
+    # ------------------------------------------------------------------
+    @property
+    def sessions(self):
+        """読み込んだ収録のリスト (data_id, key, betas, smpl, pos, contact, valid などの dict)。"""
+        return self._sessions
+
+    def segments(self, si):
+        """収録 si の有効なフレームの連続区間 [(開始, 終わり), ...]。"""
+        return self._segments(self._sessions[si], 'valid')
+
+    def window(self, si, i, e):
+        """収録 si のフレーム [i, e) を __getitem__ と同じく正規化したテンソルの dict。"""
+        return self._tensors(self._chunk(self._sessions[si], i, e))
 
     def split_val(self):
         """検証用のブロック (training.validation) のデータセットを返す (データ拡張なし, 統計量は共通)。"""
@@ -1530,6 +1556,10 @@ class InsoleIMUDataset(Dataset):
         chunk = self.data_seqs[idx]
         if self.time_augment:
             chunk = self._time_augmented_chunk(idx, chunk)
+        return self._tensors(chunk)
+
+    def _tensors(self, chunk):
+        """チャンクを被験者キーの統計量で正規化し、学習時はデータ拡張をかけてテンソルにする。"""
         st = self.id_stats.get(chunk['data_id'], next(iter(self.id_stats.values())))
         norm = {
             'gt_joint_pos':   (st['pos_mean'], st['pos_std']),

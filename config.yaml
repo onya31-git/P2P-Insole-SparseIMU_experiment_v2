@@ -346,6 +346,11 @@ training:
   #   (一定のままだとエポックごとの検証の誤差が ±2〜5 mm 上下し、最後のエポックの良し悪しが運で決まっていた)
   lr_schedule: { type: none, warmup_epochs: 0, min_lr_ratio: 0.01 }
   save_every: 0 # このエポックごとに checkpoints/epoch_XXX.pth を残す (比較実験用。0 で残さない)
+  # 重みの指数移動平均 (EMA, train.py の ModelEMA)。有効なら model.pth は EMA の重み (EMA なしは model_raw.pth)。
+  #   学習率一定のままだと最後のエポックの重みがステップごとに揺れるため、直近 1 / (1 - decay) ステップ程度の重みを平均する
+  #   (1 エポック約 135 ステップ。0.999 で約 7 エポック分)
+  #   outputs/exp_ffema (3 シード, スライド窓テスト): 32.34 → 31.34 mm, シード間の標準偏差 0.48 → 0.18, jerk 442 → 413
+  ema: { enabled: true, decay: 0.999 }
   # 検証用のブロック (dataset/time_augment.py)。学習の収録を block_sec 秒のブロックに分け、every 個に 1 個を
   #   学習から除いて検証に回し、検証の MPJPE が最も小さいエポックの重みを model.pth にする (最後は model_last.pth)
   validation:
@@ -355,7 +360,15 @@ training:
     margin_sec: 1.0 # 検証ブロックの前後この秒数は学習にも使わない
 
 test:
-  batch_size: 1
+  batch_size: 1 # target: skeleton のときのバッチサイズ (target: smpl では下の infer_batch_size を使う)
+  # スライド窓推論 (target: smpl のとき。test.py の test_smpl)。長さ seq_len の窓を stride フレームずつずらして推論し、
+  #   重なった予測を blend の重みで平均する。窓の端 (片側にしか文脈が無い) の誤差と境目の不連続が減り、
+  #   収録の最後のフレームまで推論する。null なら従来どおり重ならない seq_len フレームごと (最後の端数は使わない)
+  #   2026-12-18 の比較 (outputs/exp_slide/summary.txt, exp_8subj の 2 シード, 再学習なし):
+  #   MPJPE 33.29 → 32.55 mm (全被験者で改善), jerk 1075 → 450 m/s^3 (正解 108)。stride 20 は同じ精度で 2 倍遅い
+  stride: 50
+  blend: hann # center: 窓の中央の stride フレームだけを使う / hann: 中央ほど大きい重みで平均する
+  infer_batch_size: 32 # 窓をまとめて推論する数 (結果には影響しない)
 
 model:
   pressure_encoder:
@@ -365,6 +378,11 @@ model:
     in_features: 6 # Gyro 3 + Acc 3 (Mag は使わない)。imu_features の設定で自動的に決まる (この値は使わない)
   foot_fusion:
     embed_dim: 128
+    # attn: 圧力 → 足首の IMU のクロスアテンション (従来。時刻の位置情報が無く、窓全体の IMU を区別せずに参照する)
+    # concat: 同じ時刻の圧力と足首の IMU の特徴を結合して MLP に通す (models/foot_fusion.py)。変えたら再学習が必要
+    #   outputs/exp_ffema (3 シード, EMA あり): attn 31.34 / concat 31.08 mm で差はシードのばらつき程度、jerk は 413 → 458 と悪化
+    #   (EMA なしでは 32.34 / 32.58)。既存の重みと互換のある attn のまま
+    mode: attn
   lower_body_net:
     feature_dim: 128
     body_param_dim: 10 # SMPL の β の次元
