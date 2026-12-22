@@ -46,14 +46,23 @@ class KinematicFusionSystem(nn.Module):
         self.imu_encoder = IMUEncoder(**ie_cfg)
         self.foot_fusion = FootFusion(**mdl.get('foot_fusion', {}))
         self.lower_body_net = LowerBodyNet(**mdl.get('lower_body_net', {}))
-        self.upper_body_net = UpperBodyNet(**mdl.get('upper_body_net', {}))
-        self.kinematic_fusion = KinematicFusion(**mdl.get('kinematic_fusion', {}))
+        # 後段の入力次元は前段の出力次元から決める (config の値は使わない。大きさを変えても食い違わないように)
+        ub_cfg = dict(mdl.get('upper_body_net', {}))
+        ub_cfg['lower_latent_dim'] = self.lower_body_net.out_dim
+        self.upper_body_net = UpperBodyNet(**ub_cfg)
+        kf_cfg = dict(mdl.get('kinematic_fusion', {}))
+        kf_cfg['upper_dim'] = self.upper_body_net.out_dim
+        kf_cfg['lower_dim'] = self.lower_body_net.out_dim
+        self.kinematic_fusion = KinematicFusion(**kf_cfg)
         # 正解の形式に合わせてデコーダーを切り替える (属性名はどちらも pose_decoder)
         self.target = ((config or {}).get('dataset') or {}).get('target', 'skeleton')
+        dec_key = 'smpl_pose_decoder' if self.target == 'smpl' else 'pose_decoder'
+        dec_cfg = dict(mdl.get(dec_key, {}))
+        dec_cfg['in_features'] = self.kinematic_fusion.out_dim
         if self.target == 'smpl':
-            self.pose_decoder = SMPLPoseDecoder(**mdl.get('smpl_pose_decoder', {}))
+            self.pose_decoder = SMPLPoseDecoder(**dec_cfg)
         else:
-            self.pose_decoder = PoseDecoder(**mdl.get('pose_decoder', {}))
+            self.pose_decoder = PoseDecoder(**dec_cfg)
 
     def forward(self, left_pressure, right_pressure, imu_data, body_params, press_feat=None):
         # 1. Encoders

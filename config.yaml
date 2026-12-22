@@ -337,7 +337,9 @@ pressure_features:
 training:
   batch_size: 32
   learning_rate: 0.0001
-  num_epochs: 100
+  # outputs/exp_long (3 シード, EMA あり, テストの MPJPE): 100 → 31.40 / 200 → 30.97 / 300 → 30.73 mm (全シードで改善, jerk 417 → 389)。
+  #   200 以降は伸びが小さい。比較実験は 100 エポックで十分 (差の向きは変わらない前提)。学習時間は約 3 倍
+  num_epochs: 300
   cycle_loss_weight: 0.1
   seed: null # 乱数シード (比較実験用。null なら固定しない)
   weight_decay: 0.0 # 0 より大きいと AdamW で重みを減衰させる (0 なら従来の Adam)
@@ -390,15 +392,24 @@ model:
     num_layers: 2
     nhead: 8
     causal: False
+  # ※ 後段の入力次元 (upper_body_net.lower_latent_dim, kinematic_fusion.upper_dim / lower_dim, pose_decoder の in_features,
+  #   CycleLoss の入力) は前段の出力次元から自動で決まる (models/system.py)。下の値は使わない
   upper_body_net:
     feature_dim: 128
     lower_latent_dim: 256
     body_param_dim: 10
+    # 双方向 GRU の hidden。outputs/exp_shrink (3 シード, EMA あり): 256 → 128 で 31.34 → 32.35 mm, jerk 413 → 473 と悪化
     hidden_dim: 256
     num_layers: 2
   kinematic_fusion:
     upper_dim: 256
     lower_dim: 256
+    # Transformer の d_model (= 出力次元), FFN の中間次元, Pre-LN (true) / Post-LN (false)。既定は 512 / 2048 / false
+    #   outputs/exp_shrink: 256 / 1024 / true (6.44M → 1.65M) で 31.34 → 32.87 mm、UpperBodyNet の縮小と両方で 34.45 mm。
+    #   全シード・ほぼ全被験者で悪化したため縮小しない (容量を減らしても汎化は良くならなかった)
+    hidden_dim: 512
+    ffn_dim: 2048
+    norm_first: false
   pose_decoder: # target: skeleton のとき
     in_features: 512
     num_joints: 18

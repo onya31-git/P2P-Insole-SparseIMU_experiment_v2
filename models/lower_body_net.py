@@ -89,6 +89,7 @@ class LowerBodyNet(nn.Module):
         max_seq_len: int = 512,
     ):
         super().__init__()
+        self.out_dim = hidden_dim  # 出力 (lower_body_latent) の次元
 
         # ------------------------------------------------------------------ #
         # 身体パラメータ埋め込み                                               #

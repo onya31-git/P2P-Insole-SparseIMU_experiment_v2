@@ -77,6 +77,7 @@ def train(config_path=DEFAULT_CONFIG, ids=None):
         pose_loss_fn = PoseLoss(lambdas=config.get('losses')).to(device)
     imu_cycle_ch = cy_cfg.get('imu_channels', 6)
     cycle_loss_fn = CycleLoss(
+        pose_dim=model.kinematic_fusion.out_dim,  # body_latent の次元 (kinematic_fusion.hidden_dim)
         pressure_nodes=cy_cfg.get('pressure_nodes', 112),
         imu_channels=imu_cycle_ch,
     ).to(device)

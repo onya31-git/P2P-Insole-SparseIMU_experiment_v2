@@ -8,6 +8,7 @@ class UpperBodyNet(nn.Module):
     """
     def __init__(self, feature_dim=128, lower_latent_dim=256, body_param_dim=8, hidden_dim=256, num_layers=2):
         super(UpperBodyNet, self).__init__()
+        self.out_dim = hidden_dim  # 出力 (upper_body_latent) の次元
         
         # Embed body parameters
         self.body_param_embed = nn.Sequential(
